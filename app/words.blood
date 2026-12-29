@@ -1,0 +1,113 @@
+/// What the window says.
+namespace mosaic_maker.app
+
+/// What the status line says about how the latest operation ended, if anything. A build says it
+/// through its report instead.
+pub fn Outcome.status(o: Outcome) -> Option<str> {
+    match o {
+        .Built => .None
+        .Saved { path } => .Some("Saved to $path.")
+        .Opened { path } => .Some("Opened $path.")
+        .Exported { path, .. } => .Some("Exported to $path.")
+        .SavedCreditsList { path } => .Some("Saved the Credits List to $path.")
+        .Cancelled { operation } => .Some(if operation is .Export { .. } { "Export cancelled." } else { "Build cancelled." })
+        .Failed { operation, reason, .. } => .Some(match operation {
+            .Build => "Build failed: $reason."
+            .Open { path } => "Couldn't open $path: $reason."
+            .Save { path } => "Couldn't save $path: $reason."
+            .Export { path } => "Couldn't export $path: $reason."
+            .SaveCreditsList { path } => "Couldn't save the Credits List to $path: $reason."
+        })
+    }
+}
+
+/// What is being done to which file while an operation runs. A build works on no file of its own,
+/// so its progress speaks for it.
+pub fn Operation.title(o: Operation) -> Option<str> {
+    match o {
+        .Build => .None
+        .Open { path } => .Some("Opening ${mosaic_maker.core.file_name_of(path)}…")
+        .Save { path } => .Some("Saving ${mosaic_maker.core.file_name_of(path)}…")
+        .Export { path } => .Some("Exporting ${mosaic_maker.core.file_name_of(path)}…")
+        .SaveCreditsList { path } => .Some("Saving the Credits List to ${mosaic_maker.core.file_name_of(path)}…")
+    }
+}
+
+/// Why a greyed-out control can't be used now.
+pub fn Refused.message(r: Refused) -> str {
+    match r {
+        .Busy => "Wait until the running operation finishes"
+        .SetupIncomplete => "Choose a Target Image and a Source Library first"
+        .NothingShown => "Build or open a Mosaic first"
+    }
+}
+
+/// What the user calls `n`.
+pub fn Number.label(n: Number) -> str {
+    match n {
+        .TilesAcross => "Tiles Across"
+        .RepeatRadius => "Repeat Radius"
+        .Seed => "Seed"
+        .TileSize => "Tile Size"
+    }
+}
+
+/// Which values `number` takes, or, once one beyond them was typed, which it was held to. A Seed
+/// takes any whole number, so there is something to say only in the latter case.
+pub fn App.limit_words(a: App, number: Number) -> str {
+    let range = number.range()
+    if a.is_limited(number) {
+        return if a.value(number) == range.0 { "${range.0} at least" } else { "${range.1} at most" }
+    }
+    if number is .Seed { "" } else { "${range.0} to ${range.1}" }
+}
+
+/// What `number` does, as it is set.
+pub fn App.help_words(a: App, number: Number) -> str {
+    match number {
+        .TilesAcross => "Tiles in each row. More show finer detail."
+        .RepeatRadius => {
+            let radius = a.value(.RepeatRadius)
+            if radius == 0 { "Identical pictures may touch." }
+            else { "At least ${counted(radius, "Tile", "Tiles")} between identical pictures." }
+        }
+        .Seed => if a.value(.RepeatRadius) == 0 {
+            "Makes no difference while the Repeat Radius is 0."
+        } else {
+            "Decides which Tiles choose a Source Image first. The same Seed and settings give the same Mosaic again."
+        }
+        .TileSize => if a.export_size() is .Some((w, h)) {
+            "The PNG will be $w × $h px."
+        } else {
+            "The PNG would be over a gigapixel, the most an Export can have. Use a smaller Tile Size."
+        }
+    }
+}
+
+/// What the canvas says while there is no Mosaic on it.
+pub fn App.words_for_nothing_shown(a: App) -> str {
+    if a.session.running() is .Some(operation) { return operation.title() ?? "The Mosaic will appear here once it is built." }
+    let setup = a.session.setup()
+    match (setup.target_image.is_some(), setup.source_library.is_some()) {
+        (false, false) => "A Mosaic recreates one picture, the Target Image, out of many others, the Source Library. Choose both, then build it."
+        (true, false) => "Now choose a Source Library: a folder of pictures to use as Tiles."
+        (false, true) => "Now choose a Target Image: the picture to recreate."
+        (true, true) => "Ready to build. The Mosaic will appear here."
+    }
+}
+
+/// What the progress bar says, and how full it is.
+pub fn progress_words(progress: Option<mosaic_maker.core.Progress>) -> (str, f32) {
+    let .Some(p) = progress else { return ("Starting…", 0.0) }
+    let stage = match p.stage {
+        .AnalysingSourceImages => "Analysing Source Images"
+        .MatchingTiles => "Matching Tiles"
+        .Rendering => "Rendering Mosaic"
+        .ReadingOriginals => "Reading Originals"
+        .WritingTiles => "Writing Tiles"
+    }
+    ("$stage: ${p.done} / ${p.total}", (p.done.to_f64() / std.num.max<u64>(p.total, 1).to_f64()).to_f32())
+}
+
+/// `count` of a thing, as "1 file" or "3 files".
+pub fn counted(count: u64, one: str, many: str) -> str { if count == 1 { "1 $one" } else { "$count $many" } }

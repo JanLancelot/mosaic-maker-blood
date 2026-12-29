@@ -1,0 +1,170 @@
+/// Mosaic Maker's window: draws the [[App]], and carries out what it asks for.
+namespace mosaic_maker.app
+
+/// How often the window looks for news of what is running.
+priv const POLL_MS: i64 = 30
+
+@derive(Copy, Eq, Show)
+priv enum Win { Main }
+
+/// A job to run until something is cancelled, which makes the count of that more than `cancels`.
+priv struct Started { job: Job, cancels: u64 }
+priv struct OriginalWanted { path: str, id: mosaic_maker.core.SourceImageId, serial: u64 }
+priv struct OriginalRead { serial: u64, original: Option<image.Image> }
+
+/// Opens the window on `app` and runs until it is closed. An operation still writing a file when
+/// the window closes is let finish; a build is cancelled. Gives the exit status.
+pub fn run_window(move app: App, cache: mosaic_maker.core.AnalysisCache) -> u8 needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    let jobs = std.sync.Channel.new<Started>(0)
+    let events = std.sync.Channel.new<Event>(0)
+    let wanted = std.sync.Channel.new<OriginalWanted>(0)
+    let read = std.sync.Channel.new<OriginalRead>(0)
+    // How many times a job was asked to stop.
+    let cancels = std.sync.Atomic.new(0u64)
+    let status: u8 = 0
+    let shown = move app
+    scope {
+        let worker = fork { run_jobs(jobs, events, cancels, cache) }
+        let reader = fork { read_originals(wanted, read) }
+        status = run_until_closed(mut r, mut shown, jobs, events, wanted, read, cancels, { _, _ => true })
+        if shown.session.is_building() { let _ = cancels.fetch_add(1, .SeqCst) }
+        jobs.close()
+        wanted.close()
+        std.tasks.Task.join_ok(move worker)
+        std.tasks.Task.join_ok(move reader)
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move wanted)
+    std.sync.Channel.release(move read)
+    let _ = std.sync.Atomic.into_inner(move cancels)
+    status
+}
+
+/// Runs each job as it comes, until there will be no more.
+priv fn run_jobs(jobs: std.sync.Channel<Started>, events: std.sync.Channel<Event>, cancels: std.sync.Atomic<u64>, cache: mosaic_maker.core.AnalysisCache) needs { std.sys.Fs, std.tasks.Tasks } {
+    while (try jobs.recv()).ok() is .Some(started) {
+        run_job(started.job.clone(), cache, { move event =>
+            let _ = events.try_send(move event)
+            cancels.load(.SeqCst) == started.cancels
+        })
+    }
+}
+
+/// Reads each Original as it is asked for, alongside any job, until there will be no more.
+priv fn read_originals(wanted: std.sync.Channel<OriginalWanted>, read: std.sync.Channel<OriginalRead>) needs { std.sys.Fs } {
+    while (try wanted.recv()).ok() is .Some(asked) {
+        let original = mosaic_maker.core.read_original(asked.path, asked.id, ORIGINAL_SIZE)
+        let _ = read.try_send(OriginalRead { serial: asked.serial, original: move original })
+    }
+}
+
+/// Runs `app` in a window `r` opens, until it is closed or `watch`, called after every turn of the
+/// window, returns `false`.
+priv fn run_until_closed(
+    mut r: ui.app.Runner<Win, Msg>, mut app: App, jobs: std.sync.Channel<Started>, events: std.sync.Channel<Event>,
+    wanted: std.sync.Channel<OriginalWanted>, read: std.sync.Channel<OriginalRead>, cancels: std.sync.Atomic<u64>,
+    watch: (mut App, mut ui.app.Runner<Win, Msg>) -> bool,
+) -> u8 needs { std.sys.Random, ui.WindowHost, ui.desktop.Host } {
+    let opened = false
+    let pages_waiting = false
+    loop {
+        let waiting = pages_waiting
+        let running = r.next(mut app, { a, mut sh =>
+            sh.window(.Main, "Mosaic Maker", 1100.0, 700.0)
+            sh.on_change { info => .Resized { w: info.w, h: info.h, scale: info.scale } }
+            if a.is_waiting() { sh.every("news", std.time.millis(POLL_MS), .Tick) }
+            if waiting { sh.frame() }
+        }, { _, a, mut v => draw(a, mut v) }, { mut a, move msg, mut _cmds => a.update(move msg) })
+        if !running { return 0 }
+        if !opened {
+            if !r.is_open(.Main) { return 2 }
+            opened = true
+        }
+
+        let changed = false
+        while events.try_recv() is .Ok(event) {
+            app.receive(event.clone())
+            changed = true
+        }
+        while read.try_recv() is .Ok(answer) {
+            app.receive_original(answer.serial, answer.original.clone())
+            changed = true
+        }
+        let asks = std.mem.replace<Vec<Ask>>(mut app.asks, [])
+        for ask in asks {
+            app.carry_out(ask, jobs, wanted, cancels)
+            changed = true
+        }
+        if move app.news.take() is .Some(news) {
+            let _ = r.with_window(.Main) { mut window => let _ = window.a11y_announce(news, true) }
+        }
+        let handed = HandedOver { changed: false, waiting: false }
+        let _ = r.with_window(.Main) { mut window => handed = app.hand_over_pictures(mut window) }
+        pages_waiting = handed.waiting
+        if changed || handed.changed || handed.waiting { r.invalidate(.Main) }
+        if !watch(mut app, mut r) { return 0 }
+    }
+}
+
+/// Does what the app asked for, and tells it how that went.
+priv fn App.carry_out(
+    mut a: App, ask: Ask, jobs: std.sync.Channel<Started>, wanted: std.sync.Channel<OriginalWanted>, cancels: std.sync.Atomic<u64>,
+) needs { std.sys.Random, ui.desktop.Host } {
+    match ask {
+        .ChooseTargetImage => if chosen(.Files, ["jpg", "jpeg", "png", "webp"]) is .Some(path) { a.chose_target_image(path) }
+        .ChooseSourceLibrary => if chosen(.Folders, []) is .Some(path) { a.chose_source_library(path) }
+        .ChooseMosaicToOpen => if chosen(.Files, ["mosaic"]) is .Some(path) { a.open(path) }
+        .ChooseWhereToSave { command, suggested } => {
+            let extension = match command {
+                .Open | .Save => "mosaic"
+                .ExportPng => "png"
+                .SaveCreditsList => "md"
+            }
+            let options = ui.desktop.SaveFileOptions { default_name: .Some(suggested.clone()), allowed_extensions: [extension] }
+            if (try ui.desktop.Host.save_file(options)).ok() is .Some(.Some(path)) { a.write(command, path) }
+        }
+        .PickSeed { and_build } => {
+            if (try std.sys.Random.bytes(8)).ok() is .Some(bytes) {
+                let seed: u64 = 0
+                for byte in bytes { seed = seed << 8 | byte.to_u64() }
+                a.picked_seed(seed, and_build)
+            }
+        }
+        .Run(job) => {
+            let _ = jobs.try_send(Started { job: job.clone(), cancels: cancels.load(.SeqCst) })
+        }
+        .CancelRunning => { let _ = cancels.fetch_add(1, .SeqCst) }
+        .ReadOriginal { path, id, serial } => {
+            let _ = wanted.try_send(OriginalWanted { path: path.clone(), id, serial })
+        }
+        .Reveal { path } => a.revealed(match try ui.desktop.Host.reveal_file(path) {
+            .Ok(_) => .None
+            .Err(e) => .Some(desktop_reason(e))
+        })
+        .OpenWebLink { link } => { let _ = try ui.desktop.Host.open_url(link) }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Choosing { Files, Folders }
+
+/// The file or folder the user picks in a file dialog, or `None` if they cancel it.
+priv fn chosen(what: Choosing, extensions: [str]) -> Option<str> needs { ui.desktop.Host } {
+    let options = ui.desktop.OpenFileOptions {
+        can_choose_files: what == .Files
+        can_choose_directories: what == .Folders
+        allowed_extensions: extensions.to_vec()
+    }
+    let .Some(.Some(paths)) = (try ui.desktop.Host.open_files(options)).ok() else { return .None }
+    paths.get_cloned(0)
+}
+
+priv fn desktop_reason(e: ui.desktop.Error) -> str {
+    match e {
+        .Unsupported => "it isn't supported here"
+        .InvalidUrl { message } | .InvalidInput { message } | .Failed { message } => message.clone()
+    }
+}

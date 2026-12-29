@@ -1,0 +1,479 @@
+/// The window's state, and how it answers what the user does. It touches nothing outside itself:
+/// what needs a file dialog, another thread or the graphics host is left in `asks` and
+/// `pictures` for [[run_window]] to carry out, so tests can drive it without a window.
+namespace mosaic_maker.app
+
+pub const DEFAULT_TILES_ACROSS: u32 = 60
+/// The Tile Size Export PNG starts with.
+pub const DEFAULT_EXPORT_TILE_SIZE: u32 = 64
+/// The longest side, in pixels, the inspector shows an Original at.
+pub const ORIGINAL_SIZE: u32 = 1024
+
+pub const MENU_HEIGHT: f32 = 40.0
+pub const SETUP_WIDTH: f32 = 300.0
+pub const INSPECTOR_WIDTH: f32 = 320.0
+
+/// A number the user types.
+@derive(Copy, Eq, Show)
+pub enum Number { TilesAcross, RepeatRadius, Seed, TileSize }
+
+/// The smallest and largest value `n` takes.
+pub fn Number.range(n: Number) -> (u64, u64) {
+    match n {
+        .TilesAcross => (1, 300)
+        .RepeatRadius => (0, 20)
+        .Seed => (0, std.u64.MAX)
+        .TileSize => (1, 512)
+    }
+}
+
+/// A part of the setup panel that opens and closes.
+@derive(Copy, Eq, Show)
+pub enum Section { Advanced, SkippedFiles, CreditsFileProblems, TilesFromThumbnails }
+
+/// A command in the File menu, in its order there.
+@derive(Copy, Eq, Show)
+pub enum FileCommand { Open, Save, ExportPng, SaveCreditsList }
+
+@derive(Eq, Show)
+pub enum Msg {
+    /// Time passed while something was running.
+    Tick
+    Resized { w: f32, h: f32, scale: f32 }
+    ToggleFileMenu
+    CloseFileMenu
+    File(FileCommand)
+    ChooseTargetImage
+    ChooseSourceLibrary
+    Type { number: Number, text: str }
+    Step { number: Number, up: bool }
+    /// Picks a new Seed.
+    Randomise
+    /// Builds again with a new Seed.
+    TryAnother
+    Generate
+    Cancel
+    Toggle(Section)
+    Canvas(Pointer)
+    CanvasKeys(Keys)
+    Zoom(Zoom)
+    Escape
+    CloseExport
+    Export
+    Reveal
+    OpenWebLink { link: str }
+}
+
+/// What the app needs done outside itself.
+pub enum Ask {
+    ChooseTargetImage
+    ChooseSourceLibrary
+    ChooseMosaicToOpen
+    /// Asks where to save, starting from `suggested`.
+    ChooseWhereToSave { command: FileCommand, suggested: str }
+    /// Picks a Seed at random, and builds with it if `and_build`.
+    PickSeed { and_build: bool }
+    Run(Job)
+    /// Stops the running job, as soon as it can be.
+    CancelRunning
+    /// Reads the Original of the Source Image `id` at `path`, for the pin `serial`.
+    ReadOriginal { path: str, id: mosaic_maker.core.SourceImageId, serial: u64 }
+    Reveal { path: str }
+    OpenWebLink { link: str }
+}
+
+/// The numbers as typed, which may be unfinished, such as an empty field.
+priv struct Typed { tiles_across: str, repeat_radius: str, seed: str, tile_size: str }
+
+pub struct App {
+    pub session: Session
+    priv typed: Typed
+    /// The number last typed beyond its range, until any is changed again.
+    priv limited: Option<Number>
+    pub export_tile_size: u32
+    pub file_menu_open: bool
+    pub export_dialog_open: bool
+    priv open_sections: Vec<Section>
+    pub window_w: f32
+    pub window_h: f32
+    /// Physical pixels to a point.
+    pub scale: f32
+    /// How the shown Mosaic is being looked at. Meaningless while none is shown.
+    pub canvas: Canvas
+    pub pictures: Pictures
+    pub asks: Vec<Ask>
+    /// What a screen reader is to say next, for changes away from what it is on.
+    pub news: Option<str>
+    priv pins: u64
+}
+
+pub fn App.new(move setup: Setup) -> App {
+    let nothing = mosaic_maker.core.ScreenPoint { x: 0.0, y: 0.0 }
+    let app = App {
+        session: Session.new(move setup)
+        typed: Typed { tiles_across: "", repeat_radius: "", seed: "", tile_size: "" }
+        limited: .None
+        export_tile_size: DEFAULT_EXPORT_TILE_SIZE
+        file_menu_open: false
+        export_dialog_open: false
+        open_sections: []
+        window_w: 1100.0
+        window_h: 700.0
+        scale: 2.0
+        canvas: Canvas.fitting(1, 1, mosaic_maker.core.ScreenRect { min: nothing, max: nothing })
+        pictures: Pictures.none()
+        asks: []
+        news: .None
+        pins: 0
+    }
+    app.show_numbers()
+    app
+}
+
+/// Whether something is running whose end the window waits for.
+pub fn App.is_waiting(a: App) -> bool {
+    if a.session.running().is_some() { return true }
+    let .Some(pinned) = a.canvas.pinned else { return false }
+    pinned.original is .Loading
+}
+
+pub fn App.is_open(a: App, section: Section) -> bool { a.open_sections.contains(section) }
+
+/// The canvas's size in points: the window's, less the menu, the setup panel and, while a
+/// Source Image is pinned, the inspector.
+pub fn App.canvas_size(a: App) -> ui.Size {
+    let panels = SETUP_WIDTH + if a.canvas.pinned.is_some() { INSPECTOR_WIDTH } else { 0.0 }
+    ui.Size.new(std.num.max<f32>(a.window_w - panels, 0.0), std.num.max<f32>(a.window_h - MENU_HEIGHT, 0.0))
+}
+
+pub fn App.canvas_screen(a: App) -> mosaic_maker.core.ScreenRect {
+    let size = a.canvas_size()
+    mosaic_maker.core.ScreenRect {
+        min: mosaic_maker.core.ScreenPoint { x: 0.0, y: 0.0 }
+        max: mosaic_maker.core.ScreenPoint { x: size.w, y: size.h }
+    }
+}
+
+pub fn App.typed(a: App, number: Number) -> str {
+    match number {
+        .TilesAcross => a.typed.tiles_across.clone()
+        .RepeatRadius => a.typed.repeat_radius.clone()
+        .Seed => a.typed.seed.clone()
+        .TileSize => a.typed.tile_size.clone()
+    }
+}
+
+/// Whether what was last typed for `number` was beyond its range, so that it isn't what is set.
+pub fn App.is_limited(a: App, number: Number) -> bool { a.limited == .Some(number) }
+
+/// Answers `msg`.
+pub fn App.update(mut a: App, move msg: Msg) {
+    match move msg {
+        .Tick => {}
+        .Resized { w, h, scale } => {
+            let before = a.canvas_screen()
+            a.window_w = w
+            a.window_h = h
+            a.scale = scale
+            let after = a.canvas_screen()
+            a.canvas.resize(before, after)
+        }
+        .ToggleFileMenu => a.file_menu_open = !a.file_menu_open
+        .CloseFileMenu => a.file_menu_open = false
+        .File(command) => a.choose_file(command)
+        .ChooseTargetImage => if a.session.why_not_open().is_none() { a.asks.push(.ChooseTargetImage) }
+        .ChooseSourceLibrary => if a.session.why_not_open().is_none() { a.asks.push(.ChooseSourceLibrary) }
+        .Type { number, text } => a.type_number(number, text)
+        .Step { number, up } => {
+            let range = number.range()
+            let value = a.value(number)
+            if up && value < range.1 { a.set_value(number, value + 1) }
+            if !up && value > range.0 { a.set_value(number, value - 1) }
+            a.show_numbers()
+        }
+        .Randomise => if a.session.why_not_open().is_none() { a.asks.push(.PickSeed { and_build: false }) }
+        .TryAnother => if a.why_not_another().is_none() { a.asks.push(.PickSeed { and_build: true }) }
+        .Generate => {
+            a.show_numbers()
+            let job = try a.session.build()
+            a.run(move job)
+        }
+        .Cancel => if a.session.cancel() { a.asks.push(.CancelRunning) }
+        .Toggle(section) => {
+            let open = a.is_open(section)
+            let sections: Vec<Section> = []
+            for other in a.open_sections { if other != section { sections.push(other) } }
+            if !open { sections.push(section) }
+            a.open_sections = move sections
+        }
+        .Canvas(input) => {
+            let screen = a.canvas_screen()
+            let clicked = a.canvas.take(input, screen)
+            if clicked is .Some(point) { a.click(point) }
+        }
+        .CanvasKeys(keys) => {
+            if a.session.shown().is_none() { return }
+            let screen = a.canvas_screen()
+            let pressed = a.canvas.take_keys(keys, screen)
+            if pressed is .Some(tile) { a.pin(tile) }
+            if keys is .Step { .. } | .Pin { a.news = a.words_for_cursor() }
+        }
+        .Zoom(zoom) => {
+            if a.session.shown().is_none() { return }
+            let screen = a.canvas_screen()
+            a.canvas.zoom(zoom, a.scale, screen)
+        }
+        .Escape => {
+            if a.export_dialog_open { a.export_dialog_open = false }
+            else if a.file_menu_open { a.file_menu_open = false }
+            else { a.unpin() }
+        }
+        .CloseExport => a.export_dialog_open = false
+        .Export => {
+            if a.export_size().is_none() { return }
+            a.show_numbers()
+            a.export_dialog_open = false
+            a.ask_where_to_save(.ExportPng, ".png")
+        }
+        .Reveal => {
+            if a.pinned_path() is .Some(path) { a.asks.push(.Reveal { path }) }
+        }
+        .OpenWebLink { link } => a.asks.push(.OpenWebLink { link: move link })
+    }
+}
+
+/// Takes in the Target Image chosen in a file dialog.
+pub fn App.chose_target_image(mut a: App, path: str) {
+    let setup = a.session.setup().to_owned()
+    setup.target_image = .Some(path.clone())
+    let _ = try a.session.edit_setup(move setup)
+}
+
+/// Takes in the Source Library chosen in a file dialog.
+pub fn App.chose_source_library(mut a: App, path: str) {
+    let setup = a.session.setup().to_owned()
+    setup.source_library = .Some(path.clone())
+    let _ = try a.session.edit_setup(move setup)
+}
+
+/// Opens the Mosaic File at `path`.
+pub fn App.open(mut a: App, path: str) {
+    let job = try a.session.open(path)
+    a.run(move job)
+}
+
+/// Writes the shown Mosaic to `path`, as `command` says.
+pub fn App.write(mut a: App, command: FileCommand, path: str) {
+    let tile_size = a.export_tile_size
+    let job = match command {
+        .Open => try a.session.open(path)
+        .Save => try a.session.save(path)
+        .ExportPng => try a.session.export(path, tile_size)
+        .SaveCreditsList => try a.session.save_credits_list(path)
+    }
+    a.run(move job)
+}
+
+pub fn App.picked_seed(mut a: App, seed: u64, and_build: bool) {
+    a.set_value(.Seed, seed)
+    a.show_numbers()
+    if and_build { a.update(.Generate) }
+}
+
+/// Why building with another Seed is refused or pointless, if it is.
+pub fn App.why_not_another(a: App) -> Option<str> {
+    if a.session.why_not_build() is .Some(refused) { return .Some(refused.message()) }
+    // Tiles then never compete for a Source Image, so the order they choose in makes no difference.
+    if a.value(.RepeatRadius) == 0 { return .Some("There is only one arrangement while the Repeat Radius is 0.") }
+    .None
+}
+
+/// The size in pixels of an Export of the shown Mosaic as it is set, unless it would be too large.
+pub fn App.export_size(a: App) -> Option<(u64, u64)> {
+    let .Some(mosaic) = a.session.shown() else { return .None }
+    mosaic.export_size(a.export_tile_size)
+}
+
+/// Takes in what the running job reported, putting a newly shown Mosaic on the canvas.
+pub fn App.receive(mut a: App, move event: Event) {
+    let received = a.session.receive(move event)
+    if a.session.outcome() is .Some(outcome) { a.news = .Some(outcome.status() ?? "Mosaic built.") }
+    let .Some(rendered) = move received else { return }
+    a.canvas.pinned = .None
+    let screen = a.canvas_screen()
+    let .Some(mosaic) = a.session.shown() else { return }
+    let canvas = Canvas.fitting(mosaic.tiles_across(), mosaic.rows, screen)
+    a.canvas = move canvas
+    a.pictures.show(rendered.clone())
+    a.show_numbers()
+}
+
+/// Takes in the Original read for the pin `serial`, or that it is unreachable.
+pub fn App.receive_original(mut a: App, serial: u64, move original: Option<image.Image>) {
+    let .Some(pinned) = a.canvas.pinned else { return }
+    if pinned.serial != serial { return }
+    let found: Original = match move original {
+        .Some(picture) => {
+            let size = (picture.w, picture.h)
+            a.pictures.inspect(move picture)
+            .Shown { w: size.0, h: size.1 }
+        }
+        .None => .Unreachable
+    }
+    a.canvas.pinned = .Some(Pinned { original: found, ..pinned.clone() })
+}
+
+/// Takes in how revealing the pinned Source Image went.
+pub fn App.revealed(mut a: App, move error: Option<str>) {
+    let .Some(pinned) = a.canvas.pinned else { return }
+    a.canvas.pinned = .Some(Pinned { reveal_error: move error, ..pinned.clone() })
+}
+
+/// The path of the pinned Source Image's Original.
+pub fn App.pinned_path(a: App) -> Option<str> {
+    let .Some(mosaic) = a.session.shown() else { return .None }
+    let .Some(pinned) = a.canvas.pinned else { return .None }
+    .Some(mosaic.path_of(mosaic.source_images[pinned.source_image]))
+}
+
+/// A file name for saving or exporting the shown Mosaic: its Target Image's, ending in `suffix`
+/// in place of its extension.
+pub fn App.suggested_file_name(a: App, suffix: str) -> str {
+    let .Some(mosaic) = a.session.shown() else { return "Mosaic$suffix" }
+    let name = mosaic_maker.core.file_name_of(mosaic.target_image)
+    let stem = name.len()
+    for i in 1..name.len() { if name.byte(i) == '.' { stem = i } }
+    "${name[0..stem]}$suffix"
+}
+
+priv fn App.choose_file(mut a: App, command: FileCommand) {
+    a.file_menu_open = false
+    match command {
+        .Open => if a.session.why_not_open().is_none() { a.asks.push(.ChooseMosaicToOpen) }
+        .Save => a.ask_where_to_save(command, ".mosaic")
+        .ExportPng => a.export_dialog_open = a.session.why_not_write().is_none()
+        .SaveCreditsList => a.ask_where_to_save(command, "-credits.md")
+    }
+}
+
+priv fn App.ask_where_to_save(mut a: App, command: FileCommand, suffix: str) {
+    if a.session.why_not_write().is_some() { return }
+    let suggested = a.suggested_file_name(suffix)
+    a.asks.push(.ChooseWhereToSave { command, suggested })
+}
+
+/// Has `job` run, unless the Session refused it. Controls for a refused operation are greyed
+/// out, so there is nothing to say about it.
+priv fn App.run(mut a: App, move job: Result<Job, Refused>) {
+    if move job is .Ok(ready) { a.asks.push(.Run(move ready)) }
+}
+
+/// Pins the inspector to the Source Image filling the Tile at `point`, or unpins it where there
+/// is no Tile.
+priv fn App.click(mut a: App, point: mosaic_maker.core.ScreenPoint) {
+    if a.canvas.viewport.tile_at(point) is .Some(tile) { a.pin(tile) } else { a.unpin() }
+}
+
+/// Pins the inspector to the Source Image filling `tile`.
+priv fn App.pin(mut a: App, tile: mosaic_maker.core.Tile) {
+    a.canvas.cursor = .Some(tile)
+    let .Some(mosaic) = a.session.shown() else { return }
+    let .Some(index) = mosaic.source_image_index_at(tile) else { return }
+    if a.canvas.pinned is .Some(pinned) && pinned.source_image == index { return }
+    let source_image = mosaic.source_images[index].clone()
+    let path = mosaic.path_of(source_image)
+    let tiles = mosaic.tiles_filled_by(source_image.id)
+    a.pins += 1
+    let serial = a.pins
+    let was_open = a.canvas.pinned.is_some()
+    a.canvas.pinned = .Some(Pinned { source_image: index, tiles: move tiles, original: .Loading, reveal_error: .None, serial })
+    if !was_open {
+        let screen = a.canvas_screen()
+        a.canvas.make_room(tile, screen)
+    }
+    a.pictures.inspect(source_image.thumbnail.clone())
+    a.asks.push(.ReadOriginal { path: move path, id: source_image.id, serial })
+}
+
+/// The Tile the arrow keys are on, in words.
+pub fn App.words_for_cursor(a: App) -> Option<str> {
+    let .Some(tile) = a.canvas.cursor_shown() else { return .None }
+    let .Some(mosaic) = a.session.shown() else { return .None }
+    let .Some(source_image) = mosaic.source_image_at(tile) else { return .None }
+    let pinned = if a.canvas.pinned is .Some(p) && p.tiles.contains(tile) { ", pinned" } else { "" }
+    .Some("${source_image.file_name()}, ${tile.place()}$pinned")
+}
+
+priv fn App.unpin(mut a: App) {
+    if a.canvas.pinned.is_none() { return }
+    a.canvas.pinned = .None
+    let screen = a.canvas_screen()
+    a.canvas.take_back_room(screen)
+}
+
+pub fn App.value(a: App, number: Number) -> u64 {
+    let settings = a.session.setup().settings
+    match number {
+        .TilesAcross => settings.tiles_across.to_u64()
+        .RepeatRadius => settings.repeat_radius.to_u64()
+        .Seed => settings.seed
+        .TileSize => a.export_tile_size.to_u64()
+    }
+}
+
+priv fn App.set_value(mut a: App, number: Number, value: u64) {
+    let setup = a.session.setup().to_owned()
+    match number {
+        .TilesAcross => setup.settings.tiles_across = value.to_u32()
+        .RepeatRadius => setup.settings.repeat_radius = value.to_u32()
+        .Seed => setup.settings.seed = value
+        .TileSize => {
+            a.export_tile_size = value.to_u32()
+            return
+        }
+    }
+    let _ = try a.session.edit_setup(move setup)
+}
+
+/// Takes in `text` typed for `number`: its digits, kept within the number's range. An empty
+/// field leaves the number as it was.
+priv fn App.type_number(mut a: App, number: Number, text: str) {
+    a.limited = .None
+    let digits = ""
+    for c in text.chars() { if c >= '0' && c <= '9' { digits.push(text_of(c)) } }
+    if digits.is_empty() {
+        a.set_typed(number, "")
+        return
+    }
+    let range = number.range()
+    // Digits that don't parse make a number too large to hold.
+    let parsed = (try std.num.parse_u64(digits)).ok()
+    let value = std.num.clamp<u64>(parsed ?? range.1, range.0, range.1)
+    a.set_value(number, value)
+    if parsed != .Some(value) {
+        a.limited = .Some(number)
+        a.news = .Some("${number.label()}: ${a.limit_words(number)}")
+    }
+    let kept = a.value(number)
+    a.set_typed(number, "$kept")
+}
+
+priv fn text_of(digit: u32) -> str { "${digit - '0'}" }
+
+priv fn App.set_typed(mut a: App, number: Number, move text: str) {
+    match number {
+        .TilesAcross => a.typed.tiles_across = move text
+        .RepeatRadius => a.typed.repeat_radius = move text
+        .Seed => a.typed.seed = move text
+        .TileSize => a.typed.tile_size = move text
+    }
+}
+
+/// Shows every number as it is set, in place of what was typed.
+priv fn App.show_numbers(mut a: App) {
+    a.limited = .None
+    for number in [Number.TilesAcross, Number.RepeatRadius, Number.Seed, Number.TileSize] {
+        let value = a.value(number)
+        a.set_typed(number, "$value")
+    }
+}

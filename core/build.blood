@@ -1,0 +1,224 @@
+namespace mosaic_maker.core
+
+/// The Repeat Radius a new build starts with.
+pub const DEFAULT_REPEAT_RADIUS: u32 = 3
+
+/// A finished build: the Mosaic and what happened along the way.
+pub struct Built { pub mosaic: Mosaic, pub report: BuildReport }
+
+/// The part of a build or an Export that is currently running.
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    AnalysingSourceImages
+    MatchingTiles
+    Rendering
+    /// The first part of an Export; [[Stage.WritingTiles]] is the second.
+    ReadingOriginals
+    WritingTiles
+}
+
+/// How far a build or an Export has got: `done` of `total` items in `stage`.
+@derive(Copy, Eq, Show)
+pub struct Progress { pub stage: Stage, pub done: u64, pub total: u64 }
+
+@derive(Eq, Show)
+pub enum BuildError {
+    TargetImage(str)
+    SourceLibrary(str)
+    /// Nothing in the Source Library could be used. The report says why each file was skipped.
+    EmptySourceLibrary(BuildReport)
+    TilesAcrossOutOfRange { width: u32 }
+    TargetImageTooShort { tiles_across: u32 }
+    SourceImageChanged { path: str }
+    Cancelled
+}
+
+pub fn BuildError.message(e: BuildError) -> str {
+    match e {
+        .TargetImage(reason) => "the Target Image couldn't be read ($reason)"
+        .SourceLibrary(reason) => "the Source Library couldn't be read ($reason)"
+        .EmptySourceLibrary(report) => report.why_empty()
+        .TilesAcrossOutOfRange(width) => "Tiles Across must be between 1 and the Target Image's width ($width px)"
+        .TargetImageTooShort(tiles_across) => "the Target Image is too short for a single row of $tiles_across Tiles Across; use more Tiles Across"
+        .SourceImageChanged(path) => "$path changed or disappeared during the build"
+        .Cancelled => "the build was cancelled"
+    }
+}
+
+/// The files that a build failed for want of, each with why it was skipped.
+pub fn BuildError.skipped_files(e: BuildError) -> Vec<str> {
+    match e {
+        .EmptySourceLibrary(report) => report.skipped_files()
+        _ => []
+    }
+}
+
+/// Builds a Mosaic recreating `target_image` out of the Source Images found anywhere in
+/// `source_library`, reusing and adding to the analysis kept in `cache`.
+///
+/// Rows follow from the Target Image's aspect ratio so Tiles are square; any edge that doesn't
+/// fill a whole row of Tiles is cropped. `on_progress` is called as each stage starts and as
+/// work completes; returning `false` from it stops the build with [[BuildError.Cancelled]].
+pub fn build(
+    target_image: str,
+    source_library: str,
+    settings: BuildSettings,
+    cache: AnalysisCache,
+    on_progress: Progress -> bool,
+) -> Built needs { std.sys.Fs, std.tasks.Tasks } fails { BuildError } {
+    let target = read_target_image(target_image)?
+    let tiles_across = settings.tiles_across
+    if tiles_across == 0 || tiles_across > target.w { fail .TilesAcrossOutOfRange { width: target.w } }
+    let rows = (target.h.to_u64() * tiles_across.to_u64() / target.w.to_u64()).to_u32()
+    if rows == 0 { fail .TargetImageTooShort { tiles_across } }
+
+    let kept = cache.kept_out_of(source_library)
+    let contents = try { read_source_library(source_library, target_image)? } catch {
+        e => fail .SourceLibrary(why_unreadable(e.kind))
+    }
+    let levels = linear_levels()
+    let linear: Vec<f32> = []
+    for level in levels { linear.push(level) }
+
+    let outcomes = in_parallel(contents.files, .AnalysingSourceImages, on_progress, { relative_path =>
+        analyse_file(source_library, relative_path, kept, linear)
+    })?
+    let analysed = distinct_source_images(contents.files, move outcomes, mut contents.warnings)
+    if analysed.is_empty() {
+        fail .EmptySourceLibrary(BuildReport { warnings: contents.warnings.clone(), stats: BuildStats {} })
+    }
+
+    let tile_count = tiles_across.to_u64() * rows.to_u64()
+    report(.MatchingTiles, 0, tile_count, on_progress)?
+    let tile_side = target.w.to_f64() / tiles_across.to_f64()
+    let row_indices: Vec<u32> = []
+    for row in 0..rows { row_indices.push(row) }
+    let signature_rows = std.tasks.par_map_dynamic(row_indices, 1, { row =>
+        row_signatures(target, row, tiles_across, tile_side, linear)
+    })
+    let tiles: Vec<ColorSignature> = Vec.with_capacity(tile_count)
+    for signatures in signature_rows { for signature in signatures { tiles.push(signature) } }
+    let candidates: Vec<ColorSignature> = Vec.with_capacity(analysed.len())
+    for source_image in analysed { candidates.push(source_image.color_signature) }
+    let assignment = assign<BuildError>(tiles_across, tiles, candidates, settings.repeat_radius, settings.seed, { done =>
+        report(.MatchingTiles, done, tile_count, on_progress)?
+    })?
+    for warning in assignment.warnings { contents.warnings.push(warning.clone()) }
+
+    // Keep only the Source Images that fill at least one Tile, in the order they first do.
+    let used_index: Vec<Option<u64>> = Vec.filled(analysed.len(), .None)
+    let used: Vec<u64> = []
+    let tile_source_images: Vec<u64> = Vec.with_capacity(tile_count)
+    for index in assignment.tile_source_images {
+        if used_index[index] is .None {
+            used_index[index] = .Some(used.len())
+            used.push(index)
+        }
+        tile_source_images.push(used_index[index] ?? 0)
+    }
+
+    let thumbnails = in_parallel(used, .Rendering, on_progress, { index =>
+        thumbnail_of(std.path.join(source_library, analysed[index].paths[0]), analysed[index].id, kept)
+    })?
+    let source_images: Vec<SourceImage> = Vec.with_capacity(used.len())
+    let position: u64 = 0
+    for made in move thumbnails {
+        let source = analysed.get_view(used[position]) ?? analysed[0]
+        position += 1
+        let .Some(thumbnail) = move made else { fail .SourceImageChanged { path: source.paths[0].clone() } }
+        source_images.push(SourceImage {
+            id: source.id
+            last_known_path: source.paths[0].clone()
+            thumbnail: move thumbnail
+            credit: contents.credit_of(source.paths)
+        })
+    }
+
+    let cache_hits: u64 = 0
+    for source_image in analysed { if source_image.from_cache { cache_hits += 1 } }
+    Built {
+        mosaic: Mosaic {
+            target_image: absolute(target_image)
+            target_image_credit: contents.target_image_credit.clone()
+            source_library: absolute(source_library)
+            settings
+            rows
+            source_images: move source_images
+            tile_source_images: move tile_source_images
+        }
+        report: BuildReport {
+            warnings: contents.warnings.clone()
+            stats: BuildStats { source_images: analysed.len(), cache_hits }
+        }
+    }
+}
+
+/// Opens the Target Image, with any transparency shown on white like a Source Image's.
+priv fn read_target_image(path: str) -> image.Image needs { std.sys.Fs } fails { BuildError } {
+    let contents = try { std.sys.Fs.read(path)? } catch { e => fail .TargetImage(why_unreadable(e.kind)) }
+    let decoded = decode_picture(contents.view_of())
+    match move decoded {
+        .Ok(picture) => picture
+        .Err(reason) => fail .TargetImage(reason.message())
+    }
+}
+
+priv fn row_signatures(target: image.Image, row: u32, tiles_across: u32, tile_side: f64, linear: [f32]) -> Vec<ColorSignature> {
+    let signatures: Vec<ColorSignature> = Vec.with_capacity(tiles_across.to_u64())
+    for column in 0..tiles_across {
+        signatures.push(ColorSignature.of_square(target, column.to_f64() * tile_side, row.to_f64() * tile_side, tile_side, linear))
+    }
+    signatures
+}
+
+/// The Source Images found, in path order, so builds are repeatable however the parallel work
+/// interleaves. Byte-identical files are one Source Image, found at each of their paths. Files
+/// that can't be Source Images are left out with a warning.
+priv fn distinct_source_images(files: [str], move outcomes: Vec<Result<AnalysedSourceImage, SkipReason>>, mut warnings: Vec<BuildWarning>) -> Vec<AnalysedSourceImage> {
+    let analysed: Vec<AnalysedSourceImage> = []
+    let index_of: Map<SourceImageId, u64> = Map.new()
+    let position: u64 = 0
+    for outcome in move outcomes {
+        let path = files[position].clone()
+        position += 1
+        match move outcome {
+            .Ok(source_image) => {
+                if index_of.lookup(source_image.id) is .Some(index) {
+                    analysed[index].paths.push(move path)
+                } else {
+                    index_of.insert(source_image.id, analysed.len())
+                    analysed.push(move source_image)
+                }
+            }
+            .Err(reason) => warnings.push(.SkippedFile { path: move path, reason: move reason })
+        }
+    }
+    analysed
+}
+
+/// Passes progress on to the caller and stops the build if it says so.
+priv fn report(stage: Stage, done: u64, total: u64, on_progress: Progress -> bool) fails { BuildError } {
+    if !on_progress(Progress { stage, done, total }) { fail .Cancelled }
+}
+
+/// Runs `work` on every one of `items` across all cores, returning the results in the same
+/// order. Items go in batches, and progress through `stage` is reported from the calling thread
+/// after each.
+priv fn in_parallel<T: std.Shareable, R: std.Portable>(
+    items: [T],
+    stage: Stage,
+    on_progress: Progress -> bool,
+    work: T -> R from {},
+) -> Vec<R> needs { std.tasks.Tasks } fails { BuildError } {
+    report(stage, 0, items.len(), on_progress)?
+    let batch = std.tasks.Tasks.width() * 2
+    let results: Vec<R> = Vec.with_capacity(items.len())
+    let start: u64 = 0
+    while start < items.len() {
+        let end = std.num.min<u64>(start + batch, items.len())
+        results.append_move(std.tasks.par_map_dynamic(items[start..end], 1, work))
+        for done in start..end { report(stage, done + 1, items.len(), on_progress)? }
+        start = end
+    }
+    results
+}

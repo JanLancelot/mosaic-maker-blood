@@ -1,0 +1,67 @@
+namespace mosaic_maker.core
+
+// Pictures are `image.Image`: 8-bit RGBA, row by row. Once `on_white` has run every pixel is
+// opaque, so the fourth byte is always 255.
+
+/// A `w` × `h` picture of one opaque color.
+pub fn solid(w: u32, h: u32, r: u8, g: u8, b: u8) -> image.Image {
+    let count = w.to_u64() * h.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity(count * 4)
+    for _ in 0..count { pixels.push_bytes([r, g, b, 255]) }
+    image.Image { w, h, pixels: move pixels }
+}
+
+pub fn same_picture(a: image.Image, b: image.Image) -> bool {
+    a.w == b.w && a.h == b.h && std.bytes.eq(a.pixels.view_of(), b.pixels.view_of())
+}
+
+/// Shows any transparent areas of `picture` on white (ADR 0002). Opaque pixels stay exactly as
+/// they are. Pixels are taken as sRGB.
+pub fn on_white(mut picture: image.Image) {
+    let pixels = picture.pixels.view_of_mut()
+    let at: u64 = 0
+    while at + 4 <= pixels.len() {
+        let alpha = pixels[at + 3].to_u32()
+        if alpha != 255 {
+            for channel in at..at + 3 {
+                pixels[channel] = ((pixels[channel].to_u32() * alpha + 255 * (255 - alpha) + 127) / 255).to_u8()
+            }
+            pixels[at + 3] = 255
+        }
+        at += 4
+    }
+}
+
+/// The largest square at the center of `picture`.
+pub fn center_square(move picture: image.Image) -> image.Image {
+    if picture.w == picture.h { return picture }
+    let side = std.num.min<u32>(picture.w, picture.h)
+    let left = ((picture.w - side) / 2).to_u64()
+    let top = ((picture.h - side) / 2).to_u64()
+    let row_bytes = side.to_u64() * 4
+    let source = picture.pixels.view_of()
+    let pixels: Vec<u8> = Vec.with_capacity(row_bytes * side.to_u64())
+    for y in 0..side.to_u64() {
+        let start = ((top + y) * picture.w.to_u64() + left) * 4
+        pixels.push_bytes(source[start..start + row_bytes])
+    }
+    image.Image { w: side, h: side, pixels: move pixels }
+}
+
+/// `picture` scaled to `w` × `h` with Lanczos3, or as it is if it is that size already.
+pub fn scaled(move picture: image.Image, w: u32, h: u32) -> image.Image fails { image.Error } {
+    if picture.w == w && picture.h == h { return picture }
+    image.resize_with_cap(picture, w, h, image.MAX_RASTER_PIXELS)?
+}
+
+/// The size a picture of `w` × `h` is scaled down to so it fits within `max_side` pixels
+/// square, keeping its shape, or `None` if it fits already.
+pub fn fitted_size(w: u32, h: u32, max_side: u32) -> Option<(u32, u32)> {
+    let longest = std.num.max<u32>(w, h)
+    if longest <= max_side { return .None }
+    .Some((fitted(w, max_side, longest), fitted(h, max_side, longest)))
+}
+
+priv fn fitted(side: u32, max_side: u32, longest: u32) -> u32 {
+    std.num.max<u32>((side.to_u64() * max_side.to_u64() / longest.to_u64()).to_u32(), 1)
+}

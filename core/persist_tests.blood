@@ -1,0 +1,287 @@
+namespace mosaic_maker.core
+
+/// The Mosaic File saved by Mosaic Maker v0.1.0 (format version 1), built like
+/// `striped_mosaic` with Seed 7 from a Source Library at `/tmp/mosaic-v1-fixture/library`.
+priv const VERSION_1_MOSAIC_FILE: str = "testdata/striped-v1.mosaic"
+
+priv fn open_reason(path: str) -> str needs { std.sys.Fs } {
+    match try open_mosaic(path) {
+        .Ok(_) => "opened"
+        .Err(e) => e.message()
+    }
+}
+
+test "an opened Mosaic has the saved settings, grid, Tiles and pictures, even without its Source Library" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let mosaic = striped_mosaic(f, 7)?
+        let path = path_in(f, "striped.mosaic")
+        std.sys.Fs.write(path, std.bytes.of_str("an older file"))?
+        mosaic.save(path)?
+        let opened = open_mosaic(path)?
+        assert opened.settings == BuildSettings { tiles_across: 3, repeat_radius: 0, seed: 7 } && opened.rows == 2
+        assert opened.target_image == path_in(f, "target.png") && opened.source_library == library_of(f)
+        assert opened.target_image_credit is .None
+        assert name_at(opened, 1, 0) == "blue.png"
+        assert mapping(opened) == mapping(mosaic)
+        for i in 0..mosaic.source_images.len() {
+            assert opened.source_images[i].last_known_path == mosaic.source_images[i].last_known_path
+            assert same_picture(opened.source_images[i].thumbnail, mosaic.source_images[i].thumbnail)
+            assert original_of(opened, opened.source_images[i], 100).is_some()
+        }
+        assert same_picture(opened.rendered(), mosaic.rendered())
+
+        std.sys.Fs.remove_tree(library_of(f))?
+        let alone = open_mosaic(path)?
+        assert mapping(alone) == mapping(mosaic)
+        assert alone.path_of(alone.source_images[1]) == std.path.join(library_of(f), "colors/blue.png")
+        for source_image in alone.source_images { assert original_of(alone, source_image, 100) is .None }
+    }
+}
+
+test "the rendered picture and Thumbnails in a Mosaic File are PNGs any reader shows" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let mosaic = striped_mosaic(f, 7)?
+        let path = path_in(f, "striped.mosaic")
+        mosaic.save(path)?
+        let archive = zip.Archive.from_bytes(std.sys.Fs.read(path)?)?
+        let options = zip.Options.default()
+        let rendered = image.decode(archive.bytes("mosaic.png", options)?, image.Caps.default())?
+        assert same_picture(rendered, mosaic.rendered())
+        let id = mosaic.source_images[0].id.hex()
+        let thumbnail = image.decode(archive.bytes("thumbnails/$id.png", options)?, image.Caps.default())?
+        assert same_picture(thumbnail, mosaic.source_images[0].thumbnail)
+    }
+}
+
+test "an opened Mosaic has the Credits it was built with after its Credits Files change" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        credits_file(f, "path,artist,title,date,collection,link\nred.png,Katsushika Hokusai,Red Fuji,c. 1830,The Met,https://example.org/red\ncolors/blue.png,,Blue,,,\n")?
+        add_target_image_credits_file(f, "path,artist,title\ntarget.png,Katsushika Hokusai,The \"Great\" Wave\n")?
+        let mosaic = striped_mosaic(f, 7)?
+        let path = path_in(f, "striped.mosaic")
+        mosaic.save(path)?
+        credits_file(f, "path,title\nred.png,Edited\n")?
+        std.sys.Fs.remove(path_in(f, "credits.csv"))?
+        let opened = open_mosaic(path)?
+        assert credit_at(opened, 0, 0) == credit_at(mosaic, 0, 0) && title_at(opened, 0) == "Red Fuji"
+        assert credit_at(opened, 1, 0) == credit_at(mosaic, 1, 0) && title_at(opened, 1) == "Blue"
+        assert credit_at(opened, 0, 1) is .None
+        assert opened.target_image_credit == mosaic.target_image_credit && opened.target_image_credit.is_some()
+    }
+}
+
+test "a Mosaic File saved by v0.1.0 opens with no Credits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let opened = open_mosaic(VERSION_1_MOSAIC_FILE)?
+        assert opened.settings == BuildSettings { tiles_across: 3, repeat_radius: 0, seed: 7 } && opened.rows == 2
+        assert name_at(opened, 0, 0) == "red.png" && name_at(opened, 1, 0) == "blue.png" && name_at(opened, 2, 0) == "red.png"
+        assert name_at(opened, 0, 1) == "green.png" && name_at(opened, 1, 1) == "red.png" && name_at(opened, 2, 1) == "blue.png"
+        assert opened.target_image_credit is .None
+        for source_image in opened.source_images { assert source_image.credit is .None }
+    }
+}
+
+test "a file that isn't a whole Mosaic File of a known version is refused with the reason" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let path = path_in(f, "broken.mosaic")
+        assert open_reason(path).starts_with("the file couldn't be read (")
+        std.sys.Fs.write(path, std.bytes.of_str("not a zip at all"))?
+        assert open_reason(path).starts_with("the file isn't a Mosaic, or it is damaged (")
+        striped_mosaic(f, 7)?.save(path)?
+        let contents = std.sys.Fs.read(path)?
+        let archive = zip.Archive.from_bytes(contents)?
+        contents.truncate(contents.len() / 2)
+        std.sys.Fs.write(path, contents)?
+        assert open_reason(path).starts_with("the file isn't a Mosaic, or it is damaged (")
+
+        let manifest = archive.bytes("manifest.json", zip.Options.default())?.to_str()?
+        let edits = [
+            ("\"format_version\": 2", "\"format_version\": 0", "the file uses format version 0, which this version of Mosaic Maker can't open")
+            ("\"format_version\": 2", "\"format_version\": 3", "the file uses format version 3, which this version of Mosaic Maker can't open")
+            ("\"columns\": 3", "\"columns\": 2", "the file isn't a Mosaic, or it is damaged (the grid doesn't match Tiles Across)")
+            ("\"rows\": 2", "\"rows\": 5", "the file isn't a Mosaic, or it is damaged (6 Tiles listed for a 3 × 5 grid)")
+        ]
+        for edit in edits {
+            assert manifest.contains(edit.0)
+            archive.put("manifest.json", std.bytes.of_str(manifest.replace(edit.0, edit.1)), .Deflated)?
+            std.sys.Fs.write(path, archive.to_bytes())?
+            assert open_reason(path) == edit.2
+        }
+        archive.put("manifest.json", std.bytes.of_str(manifest), .Deflated)?
+        archive.put("mosaic.png", image.png_encode(plain(8, 8, RED))?, .Stored)?
+        std.sys.Fs.write(path, archive.to_bytes())?
+        assert open_reason(path) == "the file isn't a Mosaic, or it is damaged (the rendered Mosaic doesn't fit the grid)"
+    }
+}
+
+priv fn read_png(path: str) -> image.Image needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    image.decode(std.sys.Fs.read(path)?, image.Caps.default())?
+}
+
+priv fn tile_is(exported: image.Image, column: u32, row: u32, side: u32, color: (u8, u8, u8)) -> bool {
+    for y in row * side..(row + 1) * side { for x in column * side..(column + 1) * side {
+        if pixel(exported, x, y) != color { return false }
+    } }
+    true
+}
+
+test "an exported PNG has the chosen size per Tile" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let mosaic = striped_mosaic(f, 0)?
+        let path = path_in(f, "striped.png")
+        assert export_quietly(mosaic, path, 64)?.tiles_from_thumbnails.is_empty()
+        let exported = read_png(path)?
+        assert exported.w == 3 * 64 && exported.h == 2 * 64
+        for row in 0..2u32 { for column in 0..3u32 { assert tile_is(exported, column, row, 64, stripe(column, row)) } }
+        assert (try export_quietly(mosaic, path, 0)) is .Err(none) && none == ExportError.NoTileSize
+        assert (try export_quietly(mosaic, path, 20_000)) is .Err(large) && large == ExportError.TooLarge { tile_size: 20_000 }
+        assert (try export_quietly(mosaic, path, std.u32.MAX)) is .Err(huge) && huge is .TooLarge(_)
+    }
+}
+
+test "an Export draws Tiles from their Originals where reachable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        // Alternating 1 px columns of black and white. Scaled down to a Thumbnail, they blur to gray.
+        let stripes = painted(512, 512, { x, _ => gray(if x % 2 == 0 { 0 } else { 255 }) })
+        add_source_image(f, "stripes.png", stripes)?
+        let target_image = set_target_image(f, plain(10, 10, gray(128)))?
+        let mosaic = move build_across(f, target_image, 1)?.mosaic
+        let path = path_in(f, "stripes-export.png")
+        assert export_quietly(mosaic, path, 512)?.tiles_from_thumbnails.is_empty()
+        assert same_picture(read_png(path)?, stripes)
+    }
+}
+
+test "an Export draws Tiles from Thumbnails where Originals are unreachable and reports them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let mosaic = striped_mosaic(f, 0)?
+        let saved = path_in(f, "striped.mosaic")
+        mosaic.save(saved)?
+        std.sys.Fs.remove(std.path.join(library_of(f), "red.png"))?
+        // Edited since the build, so no longer the same Source Image.
+        add_source_image(f, "colors/blue.png", plain(8, 8, (0, 0, 254)))?
+        let path = path_in(f, "striped.png")
+        let report = export_quietly(mosaic, path, 64)?
+        assert report.tiles_from_thumbnails == [tile_at(0, 0), tile_at(1, 0), tile_at(2, 0), tile_at(1, 1), tile_at(2, 1)]
+        let exported = read_png(path)?
+        assert tile_is(exported, 0, 0, 64, RED) && tile_is(exported, 1, 0, 64, BLUE) && tile_is(exported, 0, 1, 64, GREEN)
+
+        std.sys.Fs.remove_tree(library_of(f))?
+        assert export_quietly(open_mosaic(saved)?, path, 16)?.tiles_from_thumbnails.len() == 6
+        let small = read_png(path)?
+        assert small.w == 3 * 16 && small.h == 2 * 16 && tile_is(small, 1, 1, 16, RED)
+    }
+}
+
+test "an Export into a missing folder fails and leaves nothing behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let mosaic = striped_mosaic(f, 0)?
+        assert (try export_quietly(mosaic, path_in(f, "missing/striped.png"), 8)) is .Err(e) && e is .Write(_)
+    }
+}
+
+/// Rows of pixels handed to the PNG writer in uneven batches come back as they were.
+priv fn survives_png_writer(picture: image.Image, batch: u64) -> bool fails { image.Error } {
+    let png = PngWriter.new(picture.w, picture.h)
+    let contents: Vec<u8> = []
+    let row_bytes = picture.w.to_u64() * 4
+    let start: u64 = 0
+    while start < picture.pixels.len() {
+        let end = std.num.min<u64>(start + batch * row_bytes, picture.pixels.len())
+        png.push_rows(picture.pixels.view_of()[start..end])
+        contents.push_bytes(png.take().view_of())
+        start = end
+    }
+    png.finish()
+    contents.push_bytes(png.take().view_of())
+    same_picture(image.decode(contents, image.Caps.default())?, picture)
+}
+
+test "the PNG writer keeps every pixel of flat, noisy and tiny pictures" {
+    assert survives_png_writer(plain(1, 1, RED), 1)?
+    assert survives_png_writer(plain(700, 400, (12, 200, 7)), 33)?
+    let state: u32 = 1
+    let noise = painted(311, 257, { _, _ =>
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+        ((state >> 24).to_u8(), (state >> 16).to_u8(), (state >> 8).to_u8())
+    })
+    assert survives_png_writer(noise, 100)?
+    assert survives_png_writer(painted(500, 300, { x, y => ((x / 3).to_u8(), (y / 2).to_u8(), ((x * y) / 700).to_u8()) }), 7)?
+    // Counts this lopsided would need codes longer than the 15 bits a PNG may use.
+    let skewed: Vec<u64> = [1, 1]
+    for i in 2..40u64 { skewed.push(skewed[i - 1] + skewed[i - 2]) }
+    let longest: u8 = 0
+    for length in code_lengths(skewed) { if length > longest { longest = length } }
+    assert longest == 15
+}
+
+test "an Export reports each stage to its end, and stopping it anywhere leaves the folder as it was" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let mosaic = striped_mosaic(f, 0)?
+        let folder = path_in(f, "exports")
+        std.sys.Fs.make_dir_all(folder)?
+        let path = std.path.join(folder, "striped.png")
+        std.sys.Fs.write(path, b"an earlier file")?
+        let reports: Vec<Progress> = []
+        // Stopped at the first report, then the second, and so on, until it is let finish.
+        let allowed: u64 = 0
+        loop {
+            reports.clear()
+            let result = try mosaic.export_png(path, 8, { p =>
+                reports.push(p)
+                reports.len() <= allowed
+            })
+            if result.is_ok() { break }
+            assert result is .Err(e) && e == ExportError.Cancelled
+            assert reports.len() == allowed + 1
+            assert std.sys.Fs.read_text(path)? == "an earlier file" && std.sys.Fs.list(folder)?.len() == 1
+            allowed += 1
+        }
+        let said: Vec<(Stage, u64, u64)> = []
+        for p in reports { said.push((p.stage, p.done, p.total)) }
+        assert said == [
+            (Stage.ReadingOriginals, 0, 3), (Stage.ReadingOriginals, 1, 3), (Stage.ReadingOriginals, 2, 3), (Stage.ReadingOriginals, 3, 3)
+            (Stage.WritingTiles, 0, 6), (Stage.WritingTiles, 3, 6), (Stage.WritingTiles, 6, 6)
+        ]
+        assert read_png(path)?.w == 24 && std.sys.Fs.list(folder)?.len() == 1
+    }
+}
+
+test "a missing file or folder is explained in plain words" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let missing = std.path.join(t.path(), "missing/a.mosaic")
+        assert (try open_mosaic(missing)) is .Err(e) && e.message() == "the file couldn't be read (it can't be found)"
+        assert (try std.sys.Fs.write(missing, [])) is .Err(e) && why_unwritable(e.kind) == "its folder can't be found"
+        assert why_unwritable(.Other { code: std.os.ENOSPC }) == "the disk is full"
+        assert why_unreadable(.TimedOut) == std.sys.IoKind.TimedOut.message()
+    }
+}

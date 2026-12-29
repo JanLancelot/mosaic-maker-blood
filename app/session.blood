@@ -1,0 +1,273 @@
+/// What the window works on: the setup inputs, the Mosaic shown, and the one operation that
+/// may be running, with the outcome of the latest. Starting an operation gives a [[Job]] for the
+/// caller to run elsewhere and report back on, so the Session never touches threads, files or
+/// the window itself.
+namespace mosaic_maker.app
+
+/// The longest side, in pixels, of the rendered picture handed over for the canvas.
+pub const MAX_CANVAS_PICTURE_SIDE: u32 = 8192
+
+/// The inputs a build starts from, as chosen in the setup panel.
+@derive(Eq, Show)
+pub struct Setup {
+    pub target_image: Option<str>
+    pub source_library: Option<str>
+    pub settings: mosaic_maker.core.BuildSettings
+}
+
+/// What an operation was asked to do. Saving, exporting and saving the Credits List write the
+/// shown Mosaic to the file at `path`.
+@derive(Eq, Show)
+pub enum Operation {
+    Build
+    Open { path: str }
+    Save { path: str }
+    Export { path: str }
+    SaveCreditsList { path: str }
+}
+
+/// Whether the operation can be stopped before its end. Those that can may take minutes and
+/// report their progress; the others are over quickly.
+pub fn Operation.can_be_cancelled(o: Operation) -> bool { o is .Build | .Export { .. } }
+
+/// How the latest operation ended.
+@derive(Eq, Show)
+pub enum Outcome {
+    /// Built; [[Session.build_report]] says what the build worked around.
+    Built
+    Saved { path: str }
+    Opened { path: str }
+    Exported { path: str, report: mosaic_maker.core.ExportReport }
+    SavedCreditsList { path: str }
+    Cancelled { operation: Operation }
+    Failed {
+        operation: Operation
+        reason: str
+        /// For a build that found no Source Image, each file it skipped and why.
+        skipped_files: Vec<str>
+    }
+}
+
+/// Why an operation can't start.
+@derive(Copy, Eq, Show)
+pub enum Refused {
+    /// Another operation is running.
+    Busy
+    /// The Target Image or Source Library hasn't been chosen.
+    SetupIncomplete
+    /// Saving and exporting need a Mosaic shown.
+    NothingShown
+}
+
+/// An operation to run away from the window, holding all it needs. See [[run_job]].
+pub enum Job {
+    Build { target_image: str, source_library: str, settings: mosaic_maker.core.BuildSettings }
+    Open { path: str }
+    Save { mosaic: mosaic_maker.core.Mosaic, path: str }
+    Export { mosaic: mosaic_maker.core.Mosaic, path: str, tile_size: u32 }
+    SaveCreditsList { mosaic: mosaic_maker.core.Mosaic, path: str }
+}
+
+/// What a running [[Job]] reports back. Every job ends with exactly one event other than
+/// `Progress`.
+pub enum Event {
+    Progress(mosaic_maker.core.Progress)
+    /// Finished with a Mosaic to show in place of the shown one.
+    ShowingMosaic {
+        mosaic: mosaic_maker.core.Mosaic
+        /// Its rendered picture, within [[MAX_CANVAS_PICTURE_SIDE]].
+        rendered: image.Image
+        /// What the build that made it worked around, for a built Mosaic.
+        report: Option<mosaic_maker.core.BuildReport>
+        outcome: Outcome
+    }
+    /// Finished with nothing to show.
+    Finished(Outcome)
+    /// Stopped before its end, as asked.
+    Cancelled
+    /// Failed for this reason. See [[Outcome.Failed]].
+    Failed { reason: str, skipped_files: Vec<str> }
+}
+
+priv struct Running { operation: Operation, progress: Option<mosaic_maker.core.Progress>, is_cancelling: bool }
+
+pub struct Session {
+    priv setup: Setup
+    priv shown: Option<mosaic_maker.core.Mosaic>
+    priv build_report: Option<mosaic_maker.core.BuildReport>
+    priv running: Option<Running>
+    priv outcome: Option<Outcome>
+}
+
+pub fn Session.new(move setup: Setup) -> Session {
+    Session { setup: move setup, shown: .None, build_report: .None, running: .None, outcome: .None }
+}
+
+/// The setup inputs.
+pub fn Session.setup(s: Session) -> view Setup { s.setup }
+
+/// Replaces the setup inputs. Refused while an operation runs, since opening a Mosaic File
+/// replaces them when it finishes and would lose the edits.
+pub fn Session.edit_setup(mut s: Session, move setup: Setup) fails { Refused } {
+    s.allow(s.why_not_open())?
+    s.setup = move setup
+}
+
+/// The Mosaic shown, if any.
+pub fn Session.shown(s: Session) -> Option<view mosaic_maker.core.Mosaic> {
+    match s.shown {
+        .Some(mosaic) => .Some(mosaic)
+        .None => .None
+    }
+}
+
+/// What the build that made the shown Mosaic worked around. A build clears it as it starts, and
+/// opening a Mosaic File clears it too; saving and exporting keep it.
+pub fn Session.build_report(s: Session) -> Option<view mosaic_maker.core.BuildReport> {
+    match s.build_report {
+        .Some(report) => .Some(report)
+        .None => .None
+    }
+}
+
+/// The operation running now, if any.
+pub fn Session.running(s: Session) -> Option<Operation> {
+    let .Some(running) = s.running else { return .None }
+    .Some(running.operation.clone())
+}
+
+pub fn Session.is_building(s: Session) -> bool { s.running() == .Some(Operation.Build) }
+
+/// How far the running operation has got, once it has said.
+pub fn Session.progress(s: Session) -> Option<mosaic_maker.core.Progress> {
+    let .Some(running) = s.running else { return .None }
+    running.progress
+}
+
+/// Whether the running operation has been asked to stop and hasn't yet.
+pub fn Session.is_cancelling(s: Session) -> bool {
+    let .Some(running) = s.running else { return false }
+    running.is_cancelling
+}
+
+/// Notes that the running operation is being stopped. Whether it can be, and wasn't already.
+pub fn Session.cancel(mut s: Session) -> bool {
+    let .Some(running) = s.running.clone() else { return false }
+    if running.is_cancelling || !running.operation.can_be_cancelled() { return false }
+    s.running = .Some(Running { is_cancelling: true, ..running })
+    true
+}
+
+/// How the latest operation ended. Starting another clears it.
+pub fn Session.outcome(s: Session) -> Option<Outcome> { s.outcome.clone() }
+
+/// Why a build can't start now, or `None` if it can: an operation is running, or the Target
+/// Image or the Source Library isn't chosen.
+pub fn Session.why_not_build(s: Session) -> Option<Refused> {
+    if s.running.is_some() { return .Some(.Busy) }
+    if s.setup.target_image.is_none() || s.setup.source_library.is_none() { return .Some(.SetupIncomplete) }
+    .None
+}
+
+/// Why a Mosaic File can't be opened now, nor the setup edited: an operation is running.
+pub fn Session.why_not_open(s: Session) -> Option<Refused> {
+    if s.running.is_some() { .Some(.Busy) } else { .None }
+}
+
+/// Why the shown Mosaic can't be saved or exported now: an operation is running, or no Mosaic
+/// is shown.
+pub fn Session.why_not_write(s: Session) -> Option<Refused> {
+    if s.running.is_some() { return .Some(.Busy) }
+    if s.shown.is_none() { return .Some(.NothingShown) }
+    .None
+}
+
+/// Builds a Mosaic from the setup inputs, to show in place of any shown now.
+pub fn Session.build(mut s: Session) -> Job fails { Refused } {
+    s.allow(s.why_not_build())?
+    let target_image = s.setup.target_image.clone() ?? ""
+    let source_library = s.setup.source_library.clone() ?? ""
+    let settings = s.setup.settings
+    s.build_report = .None
+    s.start(.Build)
+    .Build { target_image: move target_image, source_library: move source_library, settings }
+}
+
+/// Opens the Mosaic File at `path`, to show in place of any Mosaic shown now, and sets the setup
+/// inputs to those it was built from.
+pub fn Session.open(mut s: Session, path: str) -> Job fails { Refused } {
+    s.allow(s.why_not_open())?
+    s.start(.Open { path: path.clone() })
+    .Open { path: path.clone() }
+}
+
+/// Saves the shown Mosaic to the Mosaic File at `path`.
+pub fn Session.save(mut s: Session, path: str) -> Job fails { Refused } {
+    let mosaic = s.mosaic_to_write()?
+    s.start(.Save { path: path.clone() })
+    .Save { mosaic: move mosaic, path: path.clone() }
+}
+
+/// Exports the shown Mosaic to a PNG at `path`, each Tile drawn `tile_size` pixels square.
+pub fn Session.export(mut s: Session, path: str, tile_size: u32) -> Job fails { Refused } {
+    let mosaic = s.mosaic_to_write()?
+    s.start(.Export { path: path.clone() })
+    .Export { mosaic: move mosaic, path: path.clone(), tile_size }
+}
+
+/// Saves the shown Mosaic's Credits List to a Markdown file at `path`.
+pub fn Session.save_credits_list(mut s: Session, path: str) -> Job fails { Refused } {
+    let mosaic = s.mosaic_to_write()?
+    s.start(.SaveCreditsList { path: path.clone() })
+    .SaveCreditsList { mosaic: move mosaic, path: path.clone() }
+}
+
+/// Takes in what the running job reported. Gives the rendered picture of a Mosaic newly shown,
+/// for the canvas.
+pub fn Session.receive(mut s: Session, move event: Event) -> Option<image.Image> {
+    let .Some(running) = s.running.clone() else { return .None }
+    match move event {
+        .Progress(progress) => {
+            s.running = .Some(Running { progress: .Some(progress), ..running })
+            return .None
+        }
+        .ShowingMosaic { mosaic, rendered, report, outcome } => {
+            if outcome is .Opened { .. } {
+                s.setup = Setup {
+                    target_image: .Some(mosaic.target_image.clone())
+                    source_library: .Some(mosaic.source_library.clone())
+                    settings: mosaic.settings
+                }
+            }
+            s.shown = .Some(move mosaic)
+            s.build_report = move report
+            s.end(move outcome)
+            return .Some(move rendered)
+        }
+        .Finished(outcome) => s.end(move outcome)
+        .Cancelled => s.end(.Cancelled { operation: running.operation })
+        .Failed { reason, skipped_files } => s.end(.Failed { operation: running.operation, reason: move reason, skipped_files: move skipped_files })
+    }
+    .None
+}
+
+priv fn Session.start(mut s: Session, move operation: Operation) {
+    s.running = .Some(Running { operation: move operation, progress: .None, is_cancelling: false })
+    s.outcome = .None
+}
+
+priv fn Session.end(mut s: Session, move outcome: Outcome) {
+    s.running = .None
+    s.outcome = .Some(move outcome)
+}
+
+priv fn Session.allow(_s: Session, refused: Option<Refused>) fails { Refused } {
+    if refused is .Some(why) { fail why }
+}
+
+/// The shown Mosaic, for a job that writes it to a file.
+priv fn Session.mosaic_to_write(s: Session) -> mosaic_maker.core.Mosaic fails { Refused } {
+    s.allow(s.why_not_write())?
+    let .Some(mosaic) = s.shown else { fail .NothingShown }
+    mosaic.clone()
+}

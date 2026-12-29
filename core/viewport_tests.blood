@@ -1,0 +1,147 @@
+namespace mosaic_maker.core
+
+priv fn at(x: f32, y: f32) -> ScreenPoint { ScreenPoint { x, y } }
+
+priv fn four_by_three() -> Viewport { Viewport.fitting(4, 3, ScreenRect { min: at(100.0, 50.0), max: at(900.0, 650.0) }) }
+
+priv fn center(r: ScreenRect) -> ScreenPoint { at((r.min.x + r.max.x) / 2.0, (r.min.y + r.max.y) / 2.0) }
+
+priv fn holds(r: ScreenRect, p: ScreenPoint) -> bool { p.x >= r.min.x && p.x < r.max.x && p.y >= r.min.y && p.y < r.max.y }
+
+/// Whether each Tile's screen rectangle maps back to that Tile, and points across the Mosaic
+/// map to a Tile whose rectangle holds them.
+priv fn is_inverse(v: Viewport) -> bool {
+    for row in 0..3u32 { for column in 0..4u32 {
+        let tile = Tile { column, row }
+        let rect = v.tile_rect(tile)
+        if rect.max.x <= rect.min.x || rect.max.y <= rect.min.y { return false }
+        if v.tile_at(center(rect)) != .Some(tile) || v.tile_at(rect.min) != .Some(tile) { return false }
+    } }
+    let whole = v.mosaic_rect()
+    for i in 0..20u32 { for j in 0..20u32 {
+        let p = at(
+            whole.min.x + (whole.max.x - whole.min.x) * (i.to_f32() + 0.37) / 20.0,
+            whole.min.y + (whole.max.y - whole.min.y) * (j.to_f32() + 0.61) / 20.0,
+        )
+        let .Some(tile) = v.tile_at(p) else { return false }
+        if !holds(v.tile_rect(tile), p) { return false }
+    } }
+    true
+}
+
+test "a fitted viewport shows the whole Mosaic centered with square Tiles" {
+    let v = four_by_three()
+    // 800 × 600 holds 4 × 3 Tiles of 200 px exactly.
+    assert v.side() == 200.0
+    assert v.mosaic_rect() == ScreenRect { min: at(100.0, 50.0), max: at(900.0, 650.0) }
+    assert v.tile_rect(Tile { column: 1, row: 2 }) == ScreenRect { min: at(300.0, 450.0), max: at(500.0, 650.0) }
+}
+
+test "screen to Tile and Tile to screen are inverse at various pan and zoom levels" {
+    let v = four_by_three()
+    assert is_inverse(v)
+    v.zoom_about(at(321.0, 123.0), 3.7)
+    assert is_inverse(v)
+    v.pan(-57.5, 230.25)
+    assert is_inverse(v)
+    v.zoom_about(at(800.0, 600.0), 0.13)
+    assert is_inverse(v)
+    v.pan(1234.0, -987.0)
+    assert is_inverse(v)
+}
+
+test "points outside the Mosaic are on no Tile" {
+    let v = four_by_three()
+    v.zoom_about(at(400.0, 300.0), 0.5)
+    let r = v.mosaic_rect()
+    let middle = center(r)
+    for outside in [
+        at(r.min.x - 0.5, middle.y), at(middle.x, r.min.y - 0.5), at(r.max.x, middle.y)
+        at(middle.x, r.max.y), at(r.max.x + 100.0, r.max.y + 100.0), at(-1_000_000.0, -1_000_000.0)
+    ] { assert v.tile_at(outside) is .None }
+    assert v.tile_at(r.min) == .Some(Tile { column: 0, row: 0 })
+}
+
+/// Whether zooming `v` by `factor` about `p` leaves `p` over the same spot of the same Tile.
+priv fn zoom_keeps_spot(mut v: Viewport, p: ScreenPoint, factor: f32) -> bool {
+    let .Some(before) = v.tile_at(p) else { return false }
+    let old = v.tile_rect(before)
+    let old_side = v.side()
+    v.zoom_about(p, factor)
+    let .Some(after) = v.tile_at(p) else { return false }
+    let new = v.tile_rect(after)
+    let dx = (p.x - old.min.x) / old_side - (p.x - new.min.x) / v.side()
+    let dy = (p.y - old.min.y) / old_side - (p.y - new.min.y) / v.side()
+    before == after && dx * dx + dy * dy < 0.000001
+}
+
+test "zooming about a point keeps that point fixed, and stops at the limits" {
+    let v = four_by_three()
+    let cursor = at(437.0, 311.0)
+    for factor in [2.5f32, 1.1, 0.3, 4.0] { assert zoom_keeps_spot(mut v, cursor, factor) }
+    assert zoom_keeps_spot(mut v, cursor, 1_000_000.0)
+    assert v.side() == MAX_TILE_SIDE
+    v.zoom_about(cursor, 0.000000001)
+    assert v.side() == MIN_TILE_SIDE
+}
+
+test "visible Tiles are exactly those drawn at least partly on screen" {
+    let v = four_by_three()
+    let screen = ScreenRect { min: at(250.0, 120.0), max: at(610.0, 410.0) }
+    for step in [(1.0f32, 0.0f32, 0.0f32), (2.3, -40.0, 75.0), (0.4, 300.0, -10.0)] {
+        v.zoom_about(at(500.0, 300.0), step.0)
+        v.pan(step.1, step.2)
+        let visible = v.visible_tiles(screen)
+        assert visible.count() > 0
+        for row in 0..3u32 { for column in 0..4u32 {
+            let r = v.tile_rect(Tile { column, row })
+            let drawn = r.min.x < screen.max.x && screen.min.x < r.max.x && r.min.y < screen.max.y && screen.min.y < r.max.y
+            let listed = column >= visible.first_column && column < visible.end_column && row >= visible.first_row && row < visible.end_row
+            assert drawn == listed
+        } }
+    }
+    v.pan(5000.0, 0.0)
+    assert v.visible_tiles(screen).count() == 0
+}
+
+test "a Tile that only touches the screen's edge is not visible" {
+    // Exactly the 200 px Tiles in columns 1 and 2 of row 1.
+    let visible = four_by_three().visible_tiles(ScreenRect { min: at(300.0, 250.0), max: at(700.0, 450.0) })
+    assert visible == TileRange { first_column: 1, end_column: 3, first_row: 1, end_row: 2 }
+}
+
+test "a Mosaic is kept with the middle of the screen on it, and moved no further than that takes" {
+    let screen = ScreenRect { min: at(100.0, 50.0), max: at(900.0, 650.0) }
+    let v = four_by_three()
+    let fitted = v
+    v.keep_in(screen)
+    assert v == fitted
+    v.pan(5000.0, -5000.0)
+    v.keep_in(screen)
+    assert v.mosaic_rect() == ScreenRect { min: at(500.0, -250.0), max: at(1300.0, 350.0) }
+    // However small it is, it can't be lost.
+    v.zoom_about(at(100.0, 50.0), 0.001)
+    v.keep_in(screen)
+    assert v.visible_tiles(screen).count() == 12
+}
+
+test "revealing a Tile moves the Mosaic only as far as shows all of it" {
+    let screen = ScreenRect { min: at(100.0, 50.0), max: at(620.0, 650.0) }
+    let v = four_by_three()
+    let fitted = v
+    v.reveal(Tile { column: 1, row: 1 }, screen, 10.0)
+    assert v == fitted
+    v.reveal(Tile { column: 3, row: 1 }, screen, 10.0)
+    assert v.tile_rect(Tile { column: 3, row: 1 }) == ScreenRect { min: at(410.0, 250.0), max: at(610.0, 450.0) }
+    // One too large to show whole is centered.
+    v.zoom_about(at(500.0, 300.0), 4.0)
+    v.reveal(Tile { column: 0, row: 0 }, screen, 10.0)
+    assert middle_of(v.tile_rect(Tile { column: 0, row: 0 })) == middle_of(screen)
+}
+
+test "stepping between Tiles stops at the Mosaic's edges" {
+    let v = Viewport.fitting(60, 40, ScreenRect { min: ScreenPoint { x: 0.0, y: 0.0 }, max: ScreenPoint { x: 800.0, y: 600.0 } })
+    let middle = Tile { column: 30, row: 20 }
+    assert v.tile_from(middle, 1, 0) == Tile { column: 31, row: 20 } && v.tile_from(middle, 0, -10) == Tile { column: 30, row: 10 }
+    assert v.tile_from(middle, -100, 0) == Tile { column: 0, row: 20 } && v.tile_from(middle, 100, 100) == Tile { column: 59, row: 39 }
+}

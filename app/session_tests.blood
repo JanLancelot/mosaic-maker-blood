@@ -1,0 +1,204 @@
+namespace mosaic_maker.app
+
+test "a finished build shows its Mosaic, hands over its picture and reports" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let s = Session.new(setup_of(f))
+        let job = s.build()?
+        assert s.is_building() && s.shown().is_none()
+        let .Some(picture) = run(f, mut s, move job) else { assert false; return }
+        let .Some(mosaic) = s.shown() else { assert false; return }
+        assert mosaic_maker.core.same_picture(picture, mosaic.rendered())
+        assert s.running().is_none() && s.outcome() == .Some(Outcome.Built) && s.build_report().is_some()
+    }
+}
+
+test "saving a Credits List writes the shown Mosaic's, and the Mosaic stays shown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let s = built_session(f)?
+        let path = path_in(f, "target-credits.md")
+        let job = s.save_credits_list(path)?
+        assert s.running() == .Some(Operation.SaveCreditsList { path: path.clone() })
+        assert run(f, mut s, move job).is_none()
+        assert s.outcome() == .Some(Outcome.SavedCreditsList { path: path.clone() })
+        let .Some(mosaic) = s.shown() else { assert false; return }
+        assert std.sys.Fs.read_text(path)? == mosaic.credits_list()
+    }
+}
+
+test "a Credits List that can't be written ends failed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let s = built_session(f)?
+        let path = path_in(f, "missing folder/target-credits.md")
+        let job = s.save_credits_list(path)?
+        let _ = run(f, mut s, move job)
+        assert s.outcome() is .Some(.Failed { operation, .. }) && operation == Operation.SaveCreditsList { path: path.clone() }
+    }
+}
+
+test "a cancelled build ends cancelled and the earlier Mosaic stays shown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let s = built_session(f)?
+        let job = s.build()?
+        assert run(f, mut s, move job, true).is_none()
+        assert s.outcome() == .Some(Outcome.Cancelled { operation: .Build }) && s.running().is_none() && s.shown().is_some()
+    }
+}
+
+test "a failed build ends failed and the earlier Mosaic stays shown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let s = built_session(f)?
+        let empty = path_in(f, "empty")
+        std.sys.Fs.make_dir_all(empty)?
+        s.edit_setup(Setup { source_library: .Some(empty), ..setup_of(f) })?
+        let job = s.build()?
+        assert run(f, mut s, move job).is_none()
+        assert s.outcome() is .Some(.Failed { operation, .. }) && operation == Operation.Build
+        assert s.shown().is_some()
+    }
+}
+
+test "opening restores the setup it was built from and replaces the shown Mosaic" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let path = path_in(f, "stripes.mosaic")
+        let saved = built_session(f)?
+        let save = saved.save(path)?
+        let _ = run(f, mut saved, move save)
+        assert saved.outcome() == .Some(Outcome.Saved { path: path.clone() })
+
+        let s = Session.new(Setup {
+            target_image: .None
+            source_library: .None
+            settings: mosaic_maker.core.BuildSettings { tiles_across: 3, repeat_radius: 5, seed: 42 }
+        })
+        let open = s.open(path)?
+        let .Some(picture) = run(f, mut s, move open) else { assert false; return }
+        let .Some(mosaic) = s.shown() else { assert false; return }
+        assert s.outcome() == .Some(Outcome.Opened { path: path.clone() }) && s.setup() == setup_of(f)
+        assert mosaic_maker.core.same_picture(picture, mosaic.rendered())
+    }
+}
+
+test "the build report stays through saving and exporting, and goes when a build starts or a file opens" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let s = built_session(f)?
+        let file = path_in(f, "stripes.mosaic")
+        let save = s.save(file)?
+        assert s.outcome().is_none()
+        let _ = run(f, mut s, move save)
+        let export = s.export(path_in(f, "stripes.png"), 16)?
+        let _ = run(f, mut s, move export)
+        assert s.outcome() is .Some(.Exported { report, .. }) && report.tiles_from_thumbnails.is_empty()
+        assert s.build_report().is_some()
+
+        let build = s.build()?
+        assert s.build_report().is_none()
+        let _ = run(f, mut s, move build, true)
+        assert s.build_report().is_none()
+
+        let again = s.build()?
+        let _ = run(f, mut s, move again)
+        assert s.build_report().is_some()
+        let open = s.open(file)?
+        let _ = run(f, mut s, move open)
+        assert s.build_report().is_none()
+    }
+}
+
+test "while an operation runs, everything else and setup edits are refused as busy" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let s = built_session(f)?
+        let file = path_in(f, "stripes.mosaic")
+        let save = s.save(file)?
+        let busy: Option<Refused> = .Some(.Busy)
+        assert s.why_not_build() == busy && s.why_not_open() == busy && s.why_not_write() == busy
+        assert (try s.build()).is_err() && (try s.open(file)).is_err() && (try s.save(file)).is_err()
+        assert (try s.export(file, 16)).is_err() && (try s.save_credits_list(file)).is_err()
+        assert (try s.edit_setup(setup_of(f))).is_err()
+        assert s.running() == .Some(Operation.Save { path: file.clone() })
+        let _ = run(f, mut s, move save)
+        assert s.running().is_none() && s.why_not_build().is_none() && s.why_not_write().is_none()
+        s.edit_setup(setup_of(f))?
+    }
+}
+
+test "an incomplete setup refuses only building, and writing needs a Mosaic shown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let incomplete = Setup { source_library: .None, ..setup_of(f) }
+        let empty = Session.new(incomplete.clone())
+        assert empty.why_not_build() == .Some(Refused.SetupIncomplete) && (try empty.build()).is_err()
+        assert empty.why_not_open().is_none() && empty.why_not_write() == .Some(Refused.NothingShown)
+        assert (try empty.save(path_in(f, "a.mosaic"))).is_err() && empty.running().is_none()
+
+        let s = built_session(f)?
+        s.edit_setup(incomplete)?
+        assert s.why_not_build() == .Some(Refused.SetupIncomplete)
+        assert s.why_not_open().is_none() && s.why_not_write().is_none()
+    }
+}
+
+test "a cancelled Export ends cancelled and writes nothing, and a save can't be cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let s = built_session(f)?
+        assert !s.cancel()
+        let png = path_in(f, "stripes.png")
+        let export = s.export(png, 16)?
+        assert !s.is_cancelling() && s.cancel() && s.is_cancelling()
+        assert !s.cancel()
+        assert run(f, mut s, move export, true).is_none()
+        let .Some(outcome) = s.outcome() else { assert false; return }
+        assert outcome == Outcome.Cancelled { operation: .Export { path: png.clone() } } && outcome.status() == .Some("Export cancelled.")
+        assert !s.is_cancelling() && s.shown().is_some() && (try std.sys.Fs.read(png)).is_err()
+
+        let save = s.save(path_in(f, "stripes.mosaic"))?
+        assert !s.cancel()
+        let _ = run(f, mut s, move save)
+        assert s.outcome() is .Some(.Saved { .. })
+    }
+}
+
+test "a build of nothing but HEIC says so and keeps what it skipped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let phone = path_in(f, "phone")
+        std.sys.Fs.make_dir_all(phone)?
+        for i in 1..4u32 { std.sys.Fs.write(std.path.join(phone, "IMG_$i.HEIC"), b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic")? }
+        let s = Session.new(Setup { source_library: .Some(phone), ..setup_of(f) })
+        let job = s.build()?
+        let _ = run(f, mut s, move job)
+        let .Some(outcome) = s.outcome() else { assert false; return }
+        assert outcome.status() == .Some("Build failed: all 3 files in the Source Library are HEIC, which isn't supported; export them as JPEG and try again.")
+        assert outcome is .Failed { skipped_files, .. } && skipped_files.len() == 3
+    }
+}

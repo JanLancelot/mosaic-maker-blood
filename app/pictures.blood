@@ -1,0 +1,118 @@
+/// The pictures the graphics host holds for the window, and those waiting to be handed to it.
+namespace mosaic_maker.app
+
+/// The most detail pages held at once. Beyond this many, those out of view are dropped.
+priv const MAX_PAGES: u64 = 96
+
+/// The most detail pages put together in one frame, so zooming in never stalls a frame.
+priv const PAGES_PER_FRAME: u64 = 2
+
+@derive(Copy)
+pub struct HeldPage { pub page: DetailPage, pub image: ui.ImageId }
+
+pub struct Pictures {
+    /// The rendered Mosaic.
+    pub rendered: ui.ImageId
+    /// The pinned Source Image's Original, or its Thumbnail until that is read.
+    pub inspected: ui.ImageId
+    /// The Thumbnail of the Source Image under the pointer, and which one that is.
+    pub hovered: ui.ImageId
+    pub hovered_source_image: Option<u64>
+    pub pages: Vec<HeldPage>
+    priv new_rendered: Option<image.Image>
+    priv new_inspected: Option<image.Image>
+}
+
+pub fn Pictures.none() -> Pictures {
+    Pictures {
+        rendered: ui.ImageId.none()
+        inspected: ui.ImageId.none()
+        hovered: ui.ImageId.none()
+        hovered_source_image: .None
+        pages: []
+        new_rendered: .None
+        new_inspected: .None
+    }
+}
+
+/// Shows `rendered` on the canvas from the next frame.
+pub fn Pictures.show(mut p: Pictures, move rendered: image.Image) {
+    p.new_rendered = .Some(move rendered)
+    p.hovered_source_image = .None
+}
+
+/// Shows `picture` in the inspector from the next frame.
+pub fn Pictures.inspect(mut p: Pictures, move picture: image.Image) { p.new_inspected = .Some(move picture) }
+
+/// The picture of `page`, once it is held.
+pub fn Pictures.page(p: Pictures, page: DetailPage) -> Option<ui.ImageId> {
+    for held in p.pages { if held.page == page { return .Some(held.image) } }
+    .None
+}
+
+priv fn upload(mut window: ui.Window, id: ui.ImageId, picture: image.Image) -> ui.ImageId needs { ui.WindowHost } {
+    window.replace_image(id, picture.pixels.view_of(), picture.w.to_u64(), picture.h.to_u64())
+}
+
+/// What [[App.hand_over_pictures]] did.
+@derive(Copy, Eq, Show)
+pub struct HandedOver {
+    /// Something new is ready to draw.
+    pub changed: bool
+    /// Pages in view are still to be put together.
+    pub waiting: bool
+}
+
+/// Hands the pictures the next frame needs to `window`'s graphics host, and lets go of those no
+/// longer needed.
+pub fn App.hand_over_pictures(mut a: App, mut window: ui.Window) -> HandedOver needs { ui.WindowHost } {
+    let done = HandedOver { changed: false, waiting: false }
+    if move a.pictures.new_rendered.take() is .Some(picture) {
+        for held in a.pictures.pages { window.release_image(held.image) }
+        a.pictures.pages = []
+        a.pictures.rendered = upload(mut window, a.pictures.rendered, picture)
+        done.changed = true
+    }
+    if move a.pictures.new_inspected.take() is .Some(picture) {
+        a.pictures.inspected = upload(mut window, a.pictures.inspected, picture)
+        done.changed = true
+    }
+    let .Some(mosaic) = a.session.shown() else { return done }
+
+    if a.canvas.hovered is .Some(tile) {
+        let index = mosaic.source_image_index_at(tile)
+        if index is .Some(i) && a.pictures.hovered_source_image != index {
+            a.pictures.hovered = upload(mut window, a.pictures.hovered, mosaic.source_images[i].thumbnail)
+            a.pictures.hovered_source_image = index
+            done.changed = true
+        }
+    }
+
+    let wanted = pages_in_view(a.canvas.viewport, a.canvas_screen(), a.scale)
+    let made: u64 = 0
+    for page in wanted {
+        if a.pictures.page(page).is_some() { continue }
+        if made == PAGES_PER_FRAME { done.waiting = true; break }
+        if a.pictures.pages.len() >= MAX_PAGES && !a.pictures.drop_page_not_in(mut window, wanted) { break }
+        let picture = page.picture(mosaic)
+        let id = upload(mut window, ui.ImageId.none(), picture)
+        if id.is_none() { break }
+        a.pictures.pages.push(HeldPage { page, image: id })
+        made += 1
+        done.changed = true
+    }
+    done
+}
+
+/// Lets go of the longest held page not in `wanted`. Whether there was one.
+priv fn Pictures.drop_page_not_in(mut p: Pictures, mut window: ui.Window, wanted: Vec<DetailPage>) -> bool needs { ui.WindowHost } {
+    for i in 0..p.pages.len() {
+        if wanted.contains(p.pages[i].page) { continue }
+        window.release_image(p.pages[i].image)
+        let kept: Vec<HeldPage> = []
+        for j in 0..p.pages.len() { if j != i { kept.push(p.pages[j]) } }
+        p.pages = move kept
+        return true
+    }
+    false
+}

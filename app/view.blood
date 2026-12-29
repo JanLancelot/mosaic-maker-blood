@@ -1,0 +1,578 @@
+/// Draws the window: the bar with the File menu and the zoom, the setup panel, the Mosaic on its
+/// canvas, and the inspector while a Source Image is pinned.
+namespace mosaic_maker.app
+
+/// The most lines a section lists. Drawing thousands would make the whole window slow.
+priv const MAX_LISTED: u64 = 200
+
+/// The side of the Thumbnail shown at the pointer, in points.
+priv const HOVER_PICTURE: f32 = 128.0
+priv const CARD_WIDTH: f32 = HOVER_PICTURE + 16.0
+priv const CARD_HEIGHT: f32 = HOVER_PICTURE + 42.0
+
+/// What the keys do on the canvas, a line each.
+priv const KEYS_HELP: [str; 2] = ["Arrows move a Tile, or ten with Shift. Return pins.", "⌘+ and ⌘− zoom, ⌘0 fits, ⌘1 is 100%."]
+priv const KEYS_WIDTH: f32 = 350.0
+
+priv const PANEL_PADDING: f32 = 14.0
+/// The space before the first control over each of the bar's columns.
+priv const BAR_PADDING: f32 = 8.0
+priv const SETUP_INNER: f32 = SETUP_WIDTH - 2.0 * PANEL_PADDING
+/// The width of the lines in a section, within its frame.
+priv const SECTION_INNER: f32 = SETUP_INNER - 32.0
+priv const INSPECTOR_INNER: f32 = INSPECTOR_WIDTH - 2.0 * PANEL_PADDING
+
+priv fn fixed(pt: f32) -> ui.Sizing { .Fixed { pt } }
+
+pub fn draw(a: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg) })
+    v.stack("window", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Escape)
+        zoom_keys(mut v)
+        v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            menu_bar(a, t, mut v)
+            v.row("panels", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                setup_panel(a, t, mut v)
+                if a.session.shown() is .Some(mosaic) {
+                    canvas(a, mosaic, t, mut v)
+                    if a.canvas.pinned is .Some(pinned) { inspector(a, mosaic, pinned, t, mut v) }
+                } else {
+                    nothing_shown(a, t, mut v)
+                }
+            }
+        }
+        file_menu(a, mut v)
+        export_dialog(a, t, mut v)
+    }
+}
+
+/// A paragraph as wide as its panel.
+priv fn say(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, face: u8 = ui.FACE_REGULAR) {
+    let style = v.style(ui.Style { color: .Some(color), font: ui.Font.sized(13.0, face) })
+    v.text_box(key, text, .Fill, .Hug, style)
+}
+
+/// Text that may hold a path, `width` points wide. The toolkit gives a long path too few lines, so
+/// this breaks it into lines itself: at spaces, after slashes and hyphens, or else mid-word.
+priv fn say_path(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, width: f32) {
+    let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+    let style = v.style(ui.Style { color: .Some(color), font })
+    let lines = lines_within(text, { line => v.measure_text(line, font) <= width })
+    v.col(key, ui.Box { w: fixed(width), gap: 2.0 }) { mut v =>
+        for i in 0..lines.len() { v.item_styled(i, lines[i], style) }
+    }
+}
+
+/// Breaks `text` into the fewest lines that each satisfy `fits`.
+priv fn lines_within(text: str, fits: str -> bool) -> Vec<str> {
+    let lines: Vec<str> = []
+    let line = ""
+    // Where in `line` it may be broken, once somewhere.
+    let break_at: u64 = 0
+    for c in text.chars() {
+        let longer = line.clone()
+        std.text.push_char(mut longer, c)
+        if !line.is_empty() && !fits(longer) {
+            let end = if break_at > 0 { break_at } else { line.len() }
+            let rest = line[end..line.len()].clone()
+            lines.push(line[0..end].trim())
+            line = move rest
+            break_at = 0
+            std.text.push_char(mut line, c)
+        } else {
+            line = move longer
+        }
+        if c == ' ' || c == '/' || c == '-' { break_at = line.len() }
+    }
+    if !line.is_empty() { lines.push(line.trim()) }
+    lines
+}
+
+/// `text`, or as much of its start and end as `fits` with an ellipsis between, so that names that
+/// begin alike can still be told apart.
+priv fn shortened(text: str, fits: str -> bool) -> str {
+    if fits(text) { return text.clone() }
+    let chars: Vec<std.text.Char> = []
+    for c in text.chars() { chars.push(c) }
+    let kept = chars.len() - 1
+    while kept > 0 {
+        let start = (kept + 1) / 2
+        let short = ""
+        for i in 0..start { std.text.push_char(mut short, chars[i]) }
+        short.push("…")
+        for i in chars.len() - (kept - start)..chars.len() { std.text.push_char(mut short, chars[i]) }
+        if fits(short) { return short }
+        kept -= 1
+    }
+    "…"
+}
+
+priv fn heading(mut v: ui.View<Msg>, key: str, text: str, t: ui.Theme) {
+    let style = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD) })
+    v.text(key, text, style)
+}
+
+priv fn button(mut v: ui.View<Msg>, key: str, label: str, enabled: bool, move msg: Msg, kind: ui.kit.ButtonKind = .Secondary) {
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind, disabled: !enabled }, .Dark, move msg)
+}
+
+/// The File menu over the setup panel and the zoom over the canvas, so that neither moves when the
+/// inspector opens.
+priv fn menu_bar(a: App, t: ui.Theme, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(BAR_PADDING, 4.0) })
+    v.row("menu", ui.Box { w: .Fill, h: fixed(MENU_HEIGHT), align: .Center, style: bar }) { mut v =>
+        button(mut v, "file", "File", true, .ToggleFileMenu, .Ghost)
+        if a.session.shown().is_some() {
+            v.spacer("to canvas", .Fill, fixed(0.0))
+            v.row("zoom", ui.Box { w: fixed(std.num.max<f32>(a.window_w - SETUP_WIDTH - 2.0 * BAR_PADDING, 0.0)), gap: 16.0, align: .Center }) { mut v =>
+                zoom_controls(a, t, mut v)
+            }
+        }
+    }
+}
+
+priv fn zoom_controls(a: App, t: ui.Theme, mut v: ui.View<Msg>) {
+    let percent = a.canvas.zoom_percent(a.scale).round().to_u32()
+    v.row("sizes", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        size_button(mut v, "fit", "Fit", "Fit the whole Mosaic", a.canvas.is_fitted, .Fit)
+        size_button(mut v, "full", "100%", "Zoom to 100%", !a.canvas.is_fitted && percent == 100, .FullSize)
+    }
+    v.row("steps", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        button(mut v, "out", "−", a.canvas.can_zoom(.Out, a.scale), .Zoom(.Out), .Ghost)
+        v.describe_label("Zoom out")
+        let style = v.style(ui.Style { color: .Some(t.muted), text_align: .Some(.Center), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+        v.text_box("percent", if percent == 0 { "<1%" } else { "$percent%" }, fixed(48.0), .Hug, style)
+        button(mut v, "in", "+", a.canvas.can_zoom(.In, a.scale), .Zoom(.In), .Ghost)
+        v.describe_label("Zoom in")
+    }
+}
+
+/// A button for one way of sizing the Mosaic, outlined while it is `chosen`.
+priv fn size_button(mut v: ui.View<Msg>, key: str, label: str, spoken: str, chosen: bool, zoom: Zoom) {
+    button(mut v, key, label, true, .Zoom(zoom), if chosen { .Secondary } else { .Ghost })
+    v.describe_label(spoken)
+    if chosen { v.describe(ui.SELECTED, "") }
+}
+
+/// ⌘0 fits, ⌘1 is 100%, and ⌘+ and ⌘− step, with or without Shift for the plus.
+priv fn zoom_keys(mut v: ui.View<Msg>) {
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Char { ch: '0' }, cmd, .Zoom(.Fit))
+    v.key(.Char { ch: '1' }, cmd, .Zoom(.FullSize))
+    v.key(.Char { ch: '-' }, cmd, .Zoom(.Out))
+    for mods in [cmd, ui.Mods { cmd: true, shift: true }] {
+        v.key(.Char { ch: '+' }, mods, .Zoom(.In))
+        v.key(.Char { ch: '=' }, mods, .Zoom(.In))
+    }
+}
+
+priv fn menu_entry(label: str, refused: Option<Refused>) -> ui.kit.MenuEntry {
+    .Action { id: label.clone(), label: label.clone(), disabled: refused.is_some() }
+}
+
+priv fn file_menu(a: App, mut v: ui.View<Msg>) {
+    let commands: [FileCommand; 4] = [.Open, .Save, .ExportPng, .SaveCreditsList]
+    let entries: Vec<ui.kit.MenuEntry> = [
+        menu_entry("Open…", a.session.why_not_open())
+        menu_entry("Save…", a.session.why_not_write())
+        ui.kit.MenuEntry.Separator
+        menu_entry("Export PNG…", a.session.why_not_write())
+        menu_entry("Save Credits List…", a.session.why_not_write())
+    ]
+    if a.session.why_not_write() is .Some(refused) {
+        entries.push(ui.kit.MenuEntry.SectionHeader { label: refused.message() })
+    }
+    let state = ui.kit.MenuState { open: a.file_menu_open, highlighted: .None }
+    if !a.file_menu_open { return }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: true })
+    let place = v.style(ui.Style { pad: ui.Insets { left: BAR_PADDING, top: MENU_HEIGHT, right: 0.0, bottom: 0.0, specified: true } })
+    v.stack("file menu", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+        // A click anywhere else closes the menu.
+        v.rect("elsewhere", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(.CloseFileMenu)
+        v.decorative()
+        v.col("place", ui.Box { style: place }) { mut v =>
+            ui.kit.menu_with(mut v, "entries", state, entries.view_of(), .Dark, ui.kit.MenuConfig { width: 290.0 }, .CloseFileMenu, { index =>
+                // The third entry is the line between the commands.
+                .File(commands[if index < 2 { index } else { index - 1 }.to_u64()])
+            })
+        }
+    }
+}
+
+priv fn setup_panel(a: App, t: ui.Theme, mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(PANEL_PADDING) })
+    let editable = a.session.why_not_open().is_none()
+    let setup = a.session.setup()
+    v.scroll("setup", ui.Box { w: fixed(SETUP_WIDTH), h: .Fill, gap: 14.0, style: panel }) { mut v =>
+        heading(mut v, "title", "Mosaic Maker", t)
+
+        v.col("target", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            say(mut v, "label", "Target Image", t.text)
+            button(mut v, "choose", "Choose Target Image…", editable, .ChooseTargetImage)
+            say_path(mut v, "path", setup.target_image ?? "None chosen", t.muted, SETUP_INNER)
+        }
+        v.col("library", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            say(mut v, "label", "Source Library", t.text)
+            button(mut v, "choose", "Choose Source Library…", editable, .ChooseSourceLibrary)
+            say_path(mut v, "path", setup.source_library ?? "None chosen. Its pictures must be JPEG, PNG or WebP.", t.muted, SETUP_INNER)
+        }
+        number_field(a, mut v, "across", .TilesAcross, editable, t)
+        number_field(a, mut v, "radius", .RepeatRadius, editable, t)
+        ui.kit.accordion(mut v, "advanced", "Advanced", a.is_open(.Advanced), .Dark, .Toggle(.Advanced)) { mut v =>
+            number_field(a, mut v, "seed", .Seed, editable, t)
+        }
+
+        v.row("build", ui.Box { gap: 8.0 }) { mut v =>
+            button(mut v, "generate", "Build Mosaic", a.session.why_not_build().is_none(), .Generate, .Primary)
+            if a.session.running() is .Some(operation) && operation.can_be_cancelled() {
+                button(mut v, "cancel", "Cancel", !a.session.is_cancelling(), .Cancel)
+            }
+        }
+        if a.session.shown().is_some() {
+            v.col("another", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                let refused = a.why_not_another()
+                button(mut v, "try", "Try Another Arrangement", refused.is_none(), .TryAnother)
+                // Whatever else refuses it refuses building too, which is said below.
+                if a.session.why_not_build().is_none() && refused is .Some(why) { say(mut v, "why", why, t.muted) }
+            }
+        }
+        if a.session.running() is .Some(operation) {
+            v.col("progress", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                if operation.title() is .Some(title) { say_path(mut v, "title", title, t.text, SETUP_INNER) }
+                if operation.can_be_cancelled() {
+                    let words = progress_words(a.session.progress())
+                    ui.kit.progress_bar(mut v, "bar", words.1, SETUP_INNER, .Dark)
+                    say(mut v, "words", if a.session.is_cancelling() { "Cancelling…" } else { words.0 }, t.muted)
+                }
+            }
+        } else if a.session.why_not_build() is .Some(refused) {
+            say(mut v, "refused", "${refused.message()}.", t.muted)
+        }
+        if a.session.outcome() is .Some(outcome) {
+            if outcome.status() is .Some(status) { say_path(mut v, "status", status, t.text, SETUP_INNER) }
+            if outcome is .Exported { report, .. } { export_report(a, report, t, mut v) }
+            if outcome is .Failed { skipped_files, .. } { skipped_section(a, mut v, skipped_files, t) }
+        }
+        if a.session.build_report() is .Some(report) { build_report(a, report, t, mut v) }
+    }
+}
+
+/// A number with the values it takes beside its name and what it does underneath.
+priv fn number_field(a: App, mut v: ui.View<Msg>, key: str, number: Number, enabled: bool, t: ui.Theme) {
+    let label = number.label()
+    v.col(key, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        v.row("name", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            say(mut v, "label", label, t.text)
+            let limits = a.limit_words(number)
+            if !limits.is_empty() { say_short(mut v, "limits", limits, if a.is_limited(number) { t.text } else { t.muted }) }
+        }
+        v.row("value", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            let box = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.border), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(8.0, 6.0), color: .Some(t.text) })
+            if enabled {
+                v.field("field", label, a.typed(number), ui.FieldSpec { h: fixed(30.0), style: box }, { move text => .Type { number, text: move text } })
+                button(mut v, "less", "−", true, .Step { number, up: false })
+                v.describe_label("Decrease $label")
+                button(mut v, "more", "+", true, .Step { number, up: true })
+                v.describe_label("Increase $label")
+            } else {
+                v.text_box("field", a.typed(number), .Fill, fixed(30.0), box)
+            }
+            if number is .TileSize { say_short(mut v, "unit", "px", t.muted) }
+        }
+        say(mut v, "help", a.help_words(number), t.muted)
+    }
+}
+
+priv fn say_short(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color) {
+    let style = v.style(ui.Style { color: .Some(color), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    v.text(key, text, style)
+}
+
+/// A section of `lines` that opens and closes under `title`.
+priv fn section(a: App, mut v: ui.View<Msg>, key: str, title: str, section: Section, lines: Vec<str>, t: ui.Theme) {
+    ui.kit.accordion(mut v, key, title, a.is_open(section), .Dark, .Toggle(section)) { mut v =>
+        v.scroll("lines", ui.Box { w: .Fill, max_h: 200.0, gap: 6.0 }) { mut v =>
+            for i in 0..lines.len() {
+                v.col_ix(i, ui.Box { w: .Fill }) { mut v => say_path(mut v, "line", lines[i], t.muted, SECTION_INNER) }
+            }
+        }
+    }
+}
+
+/// A summary of the last build: how many Source Images it found, and what it worked around.
+priv fn build_report(a: App, report: mosaic_maker.core.BuildReport, t: ui.Theme, mut v: ui.View<Msg>) {
+    v.col("build report", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        let already = if report.stats.cache_hits > 0 { " (${report.stats.cache_hits} already analysed)" } else { "" }
+        say(mut v, "built", "Built from ${counted(report.stats.source_images, "Source Image", "Source Images")}$already.", t.text)
+        skipped_section(a, mut v, report.skipped_files(), t)
+        let problems = report.credits_file_problems()
+        if !problems.is_empty() {
+            section(a, mut v, "problems", counted(problems.len(), "Credits File problem", "Credits File problems"), .CreditsFileProblems, first_listed(problems), t)
+        }
+        let relaxed = report.relaxed_tile_count()
+        if relaxed > 0 {
+            say(mut v, "relaxed", "There weren't enough Source Images to keep the Repeat Radius everywhere: ${counted(relaxed, "Tile has", "Tiles have")} a copy nearer than that. Add Source Images or lower the Repeat Radius.", t.text)
+        }
+    }
+}
+
+/// The files a build skipped, if any, each with why.
+priv fn skipped_section(a: App, mut v: ui.View<Msg>, skipped: Vec<str>, t: ui.Theme) {
+    if skipped.is_empty() { return }
+    section(a, mut v, "skipped", "${counted(skipped.len(), "file", "files")} skipped", .SkippedFiles, first_listed(skipped), t)
+}
+
+/// The first [[MAX_LISTED]] of `lines`, and how many more there are.
+priv fn first_listed(lines: Vec<str>) -> Vec<str> {
+    if lines.len() <= MAX_LISTED { return lines.clone() }
+    let listed = lines[0..MAX_LISTED].to_vec()
+    listed.push("…and ${lines.len() - MAX_LISTED} more.")
+    listed
+}
+
+/// Which Tiles the last Export drew from Thumbnails, if any.
+priv fn export_report(a: App, report: mosaic_maker.core.ExportReport, t: ui.Theme, mut v: ui.View<Msg>) {
+    let tiles = report.tiles_from_thumbnails.clone()
+    let .Some(mosaic) = a.session.shown() else { return }
+    if tiles.is_empty() { return }
+    let title = if tiles.len() == 1 { "1 Tile drawn from its Thumbnail" } else { "${tiles.len()} Tiles drawn from Thumbnails" }
+    let lines: Vec<str> = []
+    if a.is_open(.TilesFromThumbnails) {
+        lines.push("Their Originals are unreachable, so the Export used Thumbnails instead.")
+        for i in 0..std.num.min<u64>(tiles.len(), MAX_LISTED) {
+            let .Some(source_image) = mosaic.source_image_at(tiles[i]) else { continue }
+            lines.push("${source_image.file_name()}, ${tiles[i].place()}")
+        }
+        if tiles.len() > MAX_LISTED { lines.push("…and ${tiles.len() - MAX_LISTED} more.") }
+    }
+    section(a, mut v, "thumbnails", title, .TilesFromThumbnails, lines, t)
+}
+
+/// Asks for the Tile Size to export at.
+priv fn export_dialog(a: App, t: ui.Theme, mut v: ui.View<Msg>) {
+    ui.kit.dialog(mut v, "export", a.export_dialog_open, "Export PNG", .Dark, .CloseExport) { mut v =>
+        number_field(a, mut v, "tile size", .TileSize, true, t)
+        say(mut v, "note", "Tiles are drawn from their Originals, or from Thumbnails where those are unreachable.", t.muted)
+        v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+            button(mut v, "export", "Export…", a.session.why_not_write().is_none() && a.export_size().is_some(), .Export, .Primary)
+            button(mut v, "cancel", "Cancel", true, .CloseExport)
+        }
+    }
+}
+
+priv fn nothing_shown(a: App, t: ui.Theme, mut v: ui.View<Msg>) {
+    let size = a.canvas_size()
+    v.col("nothing", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        let style = v.style(ui.Style { color: .Some(t.muted), text_align: .Some(.Center) })
+        v.text_box("hint", a.words_for_nothing_shown(), fixed(std.num.min<f32>(size.w, 420.0)), .Hug, style)
+    }
+}
+
+/// Puts a picture at `r` on the canvas, wherever that is: a child aligned to the end of a box
+/// too small for it reaches past the box's start, so `r` may begin off the canvas.
+priv fn picture_at(mut v: ui.View<Msg>, key: str, r: mosaic_maker.core.ScreenRect, picture: ui.ImageId) {
+    let h = r.max.y - r.min.y
+    if picture.is_none() || r.max.x <= 0.0 || r.max.y <= 0.0 { return }
+    v.row(key, ui.Box { w: .Fill, h: fixed(r.max.y), align: .End }) { mut v =>
+        v.col("across", ui.Box { w: fixed(r.max.x), h: fixed(h), align: .End }) { mut v =>
+            v.image("picture", ui.Size.new(r.max.x - r.min.x, h), picture)
+        }
+    }
+}
+
+priv fn canvas(a: App, mosaic: mosaic_maker.core.Mosaic, t: ui.Theme, mut v: ui.View<Msg>) {
+    let size = a.canvas_size()
+    let screen = a.canvas_screen()
+    let viewport = a.canvas.viewport
+    let clip = v.style(ui.Style { clip_children: true, bg: .Some(t.bg) })
+    v.stack("canvas", ui.Box { w: fixed(size.w), h: fixed(size.h), style: clip }) { mut v =>
+        picture_at(mut v, "mosaic", viewport.mosaic_rect(), a.pictures.rendered)
+        // Up close, visible Tiles are drawn again, from their Thumbnails.
+        let pages = pages_in_view(viewport, screen, a.scale)
+        for page in pages {
+            let .Some(picture) = a.pictures.page(page) else { continue }
+            let range = page.tiles(mosaic.tiles_across(), mosaic.rows)
+            let first = viewport.tile_rect(mosaic_maker.core.Tile { column: range.first_column, row: range.first_row })
+            let last = viewport.tile_rect(mosaic_maker.core.Tile { column: range.end_column - 1, row: range.end_row - 1 })
+            picture_at(mut v, "page ${page.tile_pixels} ${page.column} ${page.row}", mosaic_maker.core.ScreenRect { min: first.min, max: last.max }, picture)
+        }
+        v.stack("marks", ui.Box { w: fixed(size.w), h: fixed(size.h) }) { mut v =>
+            if a.canvas.pinned is .Some(pinned) {
+                for tile in pinned.tiles { highlight(mut v, viewport.tile_rect(tile), screen) }
+            }
+            if a.canvas.cursor_shown() is .Some(tile) {
+                cursor(mut v, viewport.tile_rect(tile))
+            } else if a.canvas.hovered is .Some(tile) {
+                outline(mut v, viewport.tile_rect(tile), 0.0, 1.0, ui.Color.srgb(255, 255, 255, 1.0))
+            }
+        }
+        if a.canvas.hovered is .Some(tile) && !a.canvas.is_dragging() {
+            let r = viewport.tile_rect(tile)
+            let at = if a.canvas.pointer is .Some(pointer) { card_beside_pointer(pointer, size) } else { card_beside_tile(r, size) }
+            hover_card(a, mosaic, tile, at, t, mut v)
+        }
+        if a.canvas.cursor_shown() is .Some(tile) && a.canvas.pinned.is_none() { keys_card(viewport.tile_rect(tile), size, t, mut v) }
+    }
+    v.on_input({ move e =>
+        match e.kind {
+            .Down { button: .Left, clicks } => .Send(.Canvas(if clicks > 1 { .PressedAgain { x: e.x, y: e.y } } else { .Pressed { x: e.x, y: e.y } }))
+            .Move => .Send(.Canvas(.Moved { x: e.x, y: e.y }))
+            .Up { button: .Left } => .Send(.Canvas(.Released { x: e.x, y: e.y }))
+            .Wheel { dy, .. } => .Send(.Canvas(.Scrolled { x: e.x, y: e.y, down: dy }))
+            .Cancel | .Leave => .Send(.Canvas(.Left))
+            .Focus => .Send(.CanvasKeys(.Focused))
+            .Blur => .Send(.CanvasKeys(.Blurred))
+            .Key { key, .. } => if canvas_keys(key, e.mods) is .Some(keys) { .Send(.CanvasKeys(keys)) } else { .Pass }
+            _ => .Pass
+        }
+    })
+    v.describe_image("The Mosaic. Arrow keys move between Tiles, Return pins one.")
+    if a.words_for_cursor() is .Some(words) { v.describe(0, words) }
+}
+
+/// What `key` does on the canvas: arrows step a Tile, or ten with Shift, and Return or Space pins.
+priv fn canvas_keys(key: ui.KeyIn, mods: ui.Mods) -> Option<Keys> {
+    if mods.cmd || mods.opt || mods.ctrl { return .None }
+    let far: i32 = if mods.shift { 10 } else { 1 }
+    match key {
+        .Left => .Some(.Step { columns: -far, rows: 0 })
+        .Right => .Some(.Step { columns: far, rows: 0 })
+        .Up => .Some(.Step { columns: 0, rows: -far })
+        .Down => .Some(.Step { columns: 0, rows: far })
+        .Enter | .Space => .Some(.Pin)
+        _ => .None
+    }
+}
+
+/// Outlines `r`, `outside` points beyond it.
+priv fn outline(mut v: ui.View<Msg>, r: mosaic_maker.core.ScreenRect, outside: f32, width: f32, color: ui.Color) {
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(r.min.x - outside, r.min.y - outside, r.max.x - r.min.x + 2.0 * outside, r.max.y - r.min.y + 2.0 * outside)
+        fill: ui.Color.clear()
+        border_w: width
+        border_color: color
+    })
+}
+
+/// Outlines a highlighted Tile, dark around bright so it shows on any picture.
+priv fn highlight(mut v: ui.View<Msg>, r: mosaic_maker.core.ScreenRect, screen: mosaic_maker.core.ScreenRect) {
+    if r.max.x < 0.0 || r.max.y < 0.0 || r.min.x > screen.max.x || r.min.y > screen.max.y { return }
+    outline(mut v, r, 1.0, 1.0, ui.Color.srgb(0, 0, 0, 1.0))
+    outline(mut v, r, 0.0, 2.0, ui.Color.srgb(255, 210, 0, 1.0))
+}
+
+/// Marks the Tile the arrow keys are on, outside any highlight so both show, and so that it can be
+/// found however small the Tile is.
+priv fn cursor(mut v: ui.View<Msg>, r: mosaic_maker.core.ScreenRect) {
+    outline(mut v, r, 4.0, 1.0, ui.Color.srgb(0, 0, 0, 1.0))
+    outline(mut v, r, 3.0, 2.0, ui.Color.srgb(255, 255, 255, 1.0))
+    outline(mut v, r, 1.0, 1.0, ui.Color.srgb(0, 0, 0, 1.0))
+}
+
+priv fn card_beside_pointer(pointer: mosaic_maker.core.ScreenPoint, size: ui.Size) -> mosaic_maker.core.ScreenPoint {
+    mosaic_maker.core.ScreenPoint {
+        x: if pointer.x + 14.0 + CARD_WIDTH > size.w { pointer.x - 14.0 - CARD_WIDTH } else { pointer.x + 14.0 }
+        y: if pointer.y + 14.0 + CARD_HEIGHT > size.h { pointer.y - 14.0 - CARD_HEIGHT } else { pointer.y + 14.0 }
+    }
+}
+
+/// To the right of the Tile at `r`, or to its left where there is no room. Beside a Tile that leaves
+/// room for neither, it lies over the Tile.
+priv fn card_beside_tile(r: mosaic_maker.core.ScreenRect, size: ui.Size) -> mosaic_maker.core.ScreenPoint {
+    let x = if r.max.x + 14.0 + CARD_WIDTH > size.w { r.min.x - 14.0 - CARD_WIDTH } else { r.max.x + 14.0 }
+    mosaic_maker.core.ScreenPoint {
+        x: std.num.max<f32>(std.num.min<f32>(x, size.w - CARD_WIDTH), 0.0)
+        y: std.num.max<f32>(std.num.min<f32>(r.min.y, size.h - CARD_HEIGHT), 0.0)
+    }
+}
+
+/// Which keys do what on the canvas, along its bottom, or its top while the keys' Tile at `r` is in
+/// the lower half.
+priv fn keys_card(r: mosaic_maker.core.ScreenRect, size: ui.Size, t: ui.Theme, mut v: ui.View<Msg>) {
+    let below = (r.min.y + r.max.y) / 2.0 <= size.h / 2.0
+    let place = v.style(ui.Style { pad: ui.Insets.all(12.0) })
+    v.col("keys", ui.Box { w: fixed(size.w), h: fixed(size.h), align: .Center, justify: if below { .End } else { .Start }, style: place }) { mut v =>
+        let card = v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.border), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(12.0, 8.0) })
+        let line = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR), text_align: .Some(.Center) })
+        v.col("card", ui.Box { w: fixed(std.num.max<f32>(std.num.min<f32>(size.w - 24.0, KEYS_WIDTH), 0.0)), gap: 2.0, style: card }) { mut v =>
+            // The canvas describes itself, keys and all.
+            v.decorative()
+            for i in 0..KEYS_HELP.len() { v.col_ix(i, ui.Box { w: .Fill }) { mut v => v.text_box("line", KEYS_HELP[i], .Fill, .Hug, line) } }
+        }
+    }
+}
+
+/// The Thumbnail and file name of the Source Image filling `tile`, at `at`.
+priv fn hover_card(a: App, mosaic: mosaic_maker.core.Mosaic, tile: mosaic_maker.core.Tile, at: mosaic_maker.core.ScreenPoint, t: ui.Theme, mut v: ui.View<Msg>) {
+    let .Some(source_image) = mosaic.source_image_at(tile) else { return }
+    if a.pictures.hovered_source_image != mosaic.source_image_index_at(tile) { return }
+    let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+    let name = shortened(source_image.file_name(), { text => v.measure_text(text, font) <= HOVER_PICTURE })
+    let place = v.style(ui.Style { pad: ui.Insets { left: at.x, top: at.y, right: 0.0, bottom: 0.0, specified: true } })
+    v.col("hover", ui.Box { style: place }) { mut v =>
+        let card = v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.border), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(8.0), clip_children: true })
+        v.col("card", ui.Box { w: fixed(CARD_WIDTH), h: fixed(CARD_HEIGHT), gap: 8.0, style: card }) { mut v =>
+            v.image("thumbnail", ui.Size.new(HOVER_PICTURE, HOVER_PICTURE), a.pictures.hovered)
+            v.text("name", name, v.style(ui.Style { color: .Some(t.text), font }))
+        }
+    }
+}
+
+/// The pinned Source Image: its Original, its Credit, where it lives, and how much it is used.
+priv fn inspector(a: App, mosaic: mosaic_maker.core.Mosaic, pinned: Pinned, t: ui.Theme, mut v: ui.View<Msg>) {
+    let source_image = mosaic.source_images[pinned.source_image].clone()
+    let unreachable = pinned.original is .Unreachable
+    let panel = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(PANEL_PADDING) })
+    v.scroll("inspector", ui.Box { w: fixed(INSPECTOR_WIDTH), h: .Fill, gap: 12.0, style: panel }) { mut v =>
+        heading(mut v, "title", "Source Image", t)
+        v.col("shown", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            let size = if pinned.original is .Shown { w, h } { fitted(w, h) } else { fitted(mosaic_maker.core.THUMBNAIL_SIZE, mosaic_maker.core.THUMBNAIL_SIZE) }
+            if !a.pictures.inspected.is_none() { v.image("picture", size, a.pictures.inspected) }
+            match pinned.original {
+                .Loading => say(mut v, "note", "Loading the Original…", t.muted)
+                .Unreachable => say(mut v, "note", "The Original is unreachable, so this is its Thumbnail.", t.muted)
+                .Shown { .. } => {}
+            }
+        }
+        if source_image.credit is .Some(credit) { show_credit(credit, t, mut v) }
+        v.col("file", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            say(mut v, "name", source_image.file_name(), t.text, ui.FACE_SEMIBOLD)
+            say_path(mut v, "path", mosaic.path_of(source_image), t.muted, INSPECTOR_INNER)
+            say(mut v, "fills", "Fills ${counted(pinned.tiles.len(), "Tile", "Tiles")}.", t.text)
+            button(mut v, "reveal", "Reveal in Finder", !unreachable, .Reveal)
+            if unreachable {
+                say(mut v, "nothing", "There's nothing to reveal: the Original was moved, renamed, edited or deleted since the Mosaic was built.", t.muted)
+            }
+            if pinned.reveal_error is .Some(error) { say(mut v, "error", "Couldn't reveal it: $error.", ui.Color.srgb(255, 110, 100, 1.0)) }
+        }
+        say(mut v, "hint", "Press Escape or click empty space to unpin.", t.muted)
+    }
+}
+
+/// The size in points of a `w` × `h` pixel picture as large as fits the inspector, never larger
+/// than its pixels.
+priv fn fitted(w: u32, h: u32) -> ui.Size {
+    let longest = std.num.max<u32>(std.num.max<u32>(w, h), 1).to_f32()
+    let shrink = std.num.min<f32>(INSPECTOR_INNER / longest, 1.0)
+    ui.Size.new(w.to_f32() * shrink, h.to_f32() * shrink)
+}
+
+/// The shown title of `credit`, linked to its web link if it has one, then each other field that
+/// is known on its own line.
+priv fn show_credit(credit: mosaic_maker.core.Credit, t: ui.Theme, mut v: ui.View<Msg>) {
+    v.col("credit", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        if credit.shown_title() is .Some(title) {
+            if credit.web_link() is .Some(link) {
+                say(mut v, "title", title, ui.Color.srgb(110, 170, 255, 1.0))
+                v.on_click(.OpenWebLink { link })
+            } else {
+                say(mut v, "title", title, t.text, ui.FACE_SEMIBOLD)
+            }
+        }
+        if credit.artist is .Some(artist) { say(mut v, "artist", artist, t.text) }
+        if credit.date is .Some(date) { say(mut v, "date", date, t.text) }
+        if credit.collection is .Some(collection) { say(mut v, "collection", collection, t.text) }
+    }
+}

@@ -1,0 +1,155 @@
+namespace mosaic_maker.app
+
+// These drive the whole window without showing it: the real loop, tasks and renderer, with file
+// dialogs answered from memory. Set MOSAIC_SCREENSHOTS to a folder to keep a picture of each.
+
+priv fn keep_screenshot(mut r: ui.app.Runner<Win, Msg>, name: str) needs { ui.WindowHost, std.sys.Env } {
+    let .Some(folder) = std.sys.Env.var("MOSAIC_SCREENSHOTS") else { return }
+    let _ = r.with_window(.Main) { mut window => let _ = window.screenshot(std.path.join(folder, name)) }
+}
+
+/// Clicks the middle of the Tile at `column`, `row`, and moves the pointer away.
+priv fn click_tile(mut a: App, column: u32, row: u32) {
+    let r = a.canvas.viewport.tile_rect(mosaic_maker.core.Tile { column, row })
+    let x = (r.min.x + r.max.x) / 2.0
+    let y = (r.min.y + r.max.y) / 2.0
+    a.update(.Canvas(.Pressed { x, y }))
+    a.update(.Canvas(.Released { x, y }))
+    a.update(.Canvas(.Left))
+}
+
+priv fn is_loading(a: App) -> bool {
+    if a.canvas.pinned is .Some(pinned) { pinned.original is .Loading } else { false }
+}
+
+test "a build is generated, inspected, saved, reopened and exported in the window" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        std.sys.Fs.write(std.path.join(library_of(f), "credits.csv"), std.bytes.of_str("path,artist,title,date,collection,link\nblue.png,Katsushika Hokusai,Under the Wave off Kanagawa,ca. 1830–32,The Metropolitan Museum of Art,https://www.metmuseum.org/art/collection/search/45434\nmissing.png,,Gone,,,\n"))?
+        let mosaic_file = path_in(f, "stripes.mosaic")
+        let png = path_in(f, "stripes.png")
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(mosaic_file.clone()))
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([mosaic_file.clone()]))
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(png.clone()))
+
+        let r = ui.app.Runner.open_headless<Win, Msg>()
+        defer r.close()
+        let step: u32 = 0
+        let settle: u32 = 0
+        let turns: u32 = 0
+        let app = App.new(setup_of(f))
+        // Cancelled before the worker can have started it.
+        app.update(.Generate)
+        app.update(.Cancel)
+        let cache = cache_of(f)
+        let jobs = std.sync.Channel.new<Started>(0)
+        let events = std.sync.Channel.new<Event>(0)
+        let wanted = std.sync.Channel.new<OriginalWanted>(0)
+        let read = std.sync.Channel.new<OriginalRead>(0)
+        let cancels = std.sync.Atomic.new(0u64)
+        let status: u8 = 1
+        scope {
+            let worker = fork { run_jobs(jobs, events, cancels, cache) }
+            let reader = fork { read_originals(wanted, read) }
+            status = run_until_closed(mut r, mut app, jobs, events, wanted, read, cancels) { mut a, mut r =>
+                turns += 1
+                if turns > 4000 { return false }
+                // The window would otherwise sleep until something happens in it.
+                if !a.is_waiting() { r.wake_now() }
+                // Each step waits for what the one before it started, then a few turns to be drawn.
+                if a.is_waiting() { settle = 0; return true }
+                settle += 1
+                if settle < 6 { return true }
+                settle = 0
+                step += 1
+                match step {
+                    1 => {
+                        assert a.session.outcome() == .Some(Outcome.Cancelled { operation: .Build }) && a.session.shown().is_none()
+                        keep_screenshot(mut r, "nothing-shown.png")
+                        a.update(.Generate)
+                    }
+                    2 => {
+                        assert a.session.outcome() == .Some(Outcome.Built)
+                        keep_screenshot(mut r, "built.png")
+                        a.update(.Toggle(.CreditsFileProblems))
+                        click_tile(mut a, 4, 1)
+                        assert is_loading(a)
+                    }
+                    3 => {
+                        let .Some(pinned) = a.canvas.pinned else { assert false; return false }
+                        assert pinned.original == Original.Shown { w: 64, h: 64 } && pinned.tiles.len() == 8
+                        keep_screenshot(mut r, "tile-pinned-credit.png")
+                        a.update(.Reveal)
+                        a.update(.OpenWebLink { link: "https://www.metmuseum.org/art/collection/search/45434" })
+                        a.update(.File(.Save))
+                    }
+                    4 => {
+                        assert a.session.outcome() == .Some(Outcome.Saved { path: mosaic_file.clone() })
+                        let _ = try std.sys.Fs.remove_tree(library_of(f))
+                        a.update(.File(.Open))
+                    }
+                    5 => {
+                        assert a.session.outcome() == .Some(Outcome.Opened { path: mosaic_file.clone() })
+                        click_tile(mut a, 4, 1)
+                    }
+                    6 => {
+                        let .Some(pinned) = a.canvas.pinned else { assert false; return false }
+                        assert pinned.original == Original.Unreachable
+                        keep_screenshot(mut r, "reopened-original-unreachable.png")
+                        a.update(.File(.ExportPng))
+                        assert a.export_dialog_open
+                    }
+                    7 => {
+                        keep_screenshot(mut r, "export-dialog.png")
+                        a.update(.Type { number: .TileSize, text: "16" })
+                        a.update(.Export)
+                    }
+                    8 => {
+                        assert a.session.outcome() is .Some(.Exported { report, .. }) && report.tiles_from_thumbnails.len() == 32
+                        a.update(.Escape)
+                        a.update(.Toggle(.TilesFromThumbnails))
+                        a.update(.Canvas(.Scrolled { x: 300.0, y: 300.0, down: -60.0 }))
+                    }
+                    9 => {
+                        assert a.canvas.pinned.is_none() && a.canvas.hovered.is_some()
+                        assert a.pictures.pages.len() > 0
+                        keep_screenshot(mut r, "export-tiles-from-thumbnails.png")
+                        a.update(.ToggleFileMenu)
+                    }
+                    10 => {
+                        keep_screenshot(mut r, "file-menu.png")
+                        a.update(.CloseFileMenu)
+                        let _ = r.with_window(.Main) { mut window => window.set_logical_size(900, 640) }
+                        // The host tells of a size the user chose, in sixteenths of a point, but not of one set here.
+                        let _ = ui.WindowHost.post_event(r.window_handle(.Main), ui.engine.EV_RESIZE.to_u64(), 0, 900 * 16, 640 * 16)
+                    }
+                    _ => {
+                        assert a.window_w == 900.0 && a.window_h == 640.0 && a.canvas_size().w == 600.0
+                        keep_screenshot(mut r, "resized.png")
+                        return false
+                    }
+                }
+                r.invalidate(.Main)
+                true
+            }
+            jobs.close()
+            wanted.close()
+            std.tasks.Task.join_ok(move worker)
+            std.tasks.Task.join_ok(move reader)
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move events)
+        std.sync.Channel.release(move wanted)
+        std.sync.Channel.release(move read)
+        let _ = std.sync.Atomic.into_inner(move cancels)
+        assert status == 0 && step == 11
+        assert ui.desktop.MemoryDesktopCtrl.revealed_files() == [std.path.join(library_of(f), "blue.png")]
+        assert ui.desktop.MemoryDesktopCtrl.opened_urls().len() == 1
+        let calls = ui.desktop.MemoryDesktopCtrl.save_calls()
+        assert calls[0].default_name == .Some("target.mosaic") && calls[1].default_name == .Some("target.png")
+        let exported = image.decode(std.sys.Fs.read(png)?, image.Caps.default())?
+        assert exported.w == TILES_ACROSS * 16 && exported.h == ROWS * 16
+    }
+}

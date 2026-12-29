@@ -1,0 +1,75 @@
+namespace mosaic_maker.core
+
+/// Writes the file at `path` with `write`, replacing any file there. The file is written whole
+/// and then moved into place, so an existing file is left as it was if writing fails.
+pub fn write_replacing<E>(path: str, write: std.os.Fd -> () fails E) needs { std.sys.Fs } fails { std.sys.IoError, E } {
+    let (process, nonce) = std.sys.Fs.temp_seed(path)
+    let unfinished = "$path.$process-$nonce.tmp"
+    write_new<E>(unfinished, write)?
+    errdefer remove_quiet(unfinished)
+    std.sys.Fs.rename(unfinished, path)?
+}
+
+priv fn write_new<E>(path: str, write: std.os.Fd -> () fails E) needs { std.sys.Fs } fails { std.sys.IoError, E } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    errdefer remove_quiet(path)
+    defer std.sys.Fs.close_quiet(move fd)
+    write(fd)?
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+/// Why a file or folder couldn't be read, in words for the user.
+pub fn why_unreadable(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "it can't be found"
+        .Denied => "you don't have permission to open it"
+        .NotPermitted => "access was refused; check Privacy & Security in System Settings"
+        _ => kind.message()
+    }
+}
+
+/// Why a file couldn't be written, in words for the user.
+pub fn why_unwritable(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "its folder can't be found"
+        .Denied => "you don't have permission to save there"
+        .NotPermitted => "access was refused; check Privacy & Security in System Settings"
+        .Other { code } => if code == std.os.ENOSPC { "the disk is full" } else { kind.message() }
+        _ => kind.message()
+    }
+}
+
+/// `path` made absolute. An absolute path is kept as it is, symbolic links and all.
+pub fn absolute(path: str) -> str needs { std.sys.Fs } {
+    if std.path.is_abs(path) { return path.clone() }
+    std.sys.Fs.resolve(path) ?? path.clone()
+}
+
+/// The folder holding the file at `path`.
+pub fn folder_of(path: str) -> str {
+    let folder = std.path.parent(path) ?? "."
+    if folder.is_empty() { "." } else { folder }
+}
+
+/// Where `path` is within `folder`, both already resolved: empty for the folder itself, and
+/// `None` if it is outside it.
+pub fn within(path: str, folder: str) -> Option<str> {
+    if path == folder { return .Some("") }
+    let prefix = if folder.ends_with("/") { folder.clone() } else { "$folder/" }
+    if path.starts_with(prefix) { .Some(path[prefix.len()..path.len()].clone()) } else { .None }
+}
+
+/// Orders paths part by part, so a folder's files stay together: `a/b` comes before `a.png`.
+pub fn path_order(a: str, b: str) -> Ordering {
+    let shared = std.num.min<u64>(a.len(), b.len())
+    for i in 0..shared {
+        let x = part_rank(a.byte(i))
+        let y = part_rank(b.byte(i))
+        if x != y { return std.Ord.cmp(x, y) }
+    }
+    std.Ord.cmp(a.len(), b.len())
+}
+
+@inline
+priv fn part_rank(b: u8) -> u32 { if b == '/' { 0 } else { b.to_u32() + 1 } }

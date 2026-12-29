@@ -1,0 +1,117 @@
+namespace mosaic_maker.core
+
+/// The kinds of entry the cache keeps for each Source Image, each in its own folder.
+@derive(Copy)
+priv enum CacheEntry { Signature, Thumbnail }
+
+/// Where per-Source Image analysis and Thumbnails are kept between builds, keyed by Source
+/// Image identity. One cache serves every Source Library, and it is never written inside one.
+/// Its layout is that of the Rust Mosaic Maker, so the two share their entries.
+@derive(Eq, Show)
+pub struct AnalysisCache {
+    folder: str
+    /// False once the cache has turned out to lie inside the Source Library being built.
+    writable: bool
+}
+
+/// A cache kept in `folder`.
+pub fn AnalysisCache.in_folder(folder: str) -> AnalysisCache {
+    AnalysisCache { folder: folder.clone(), writable: true }
+}
+
+/// A cache in the user's cache folder (`~/Library/Caches/mosaic-maker/` on macOS), or in the
+/// temporary folder where there is none.
+pub fn AnalysisCache.in_user_cache_folder() -> AnalysisCache needs { std.sys.Env } {
+    let home = std.sys.home_dir()
+    let on_macos = std.os.target() is .MacOs
+    let parent = if on_macos && home is .Some(folder) {
+        std.path.join(folder, "Library/Caches")
+    } else {
+        std.sys.cache_dir() ?? std.sys.temp_dir()
+    }
+    AnalysisCache.in_folder(std.path.join(parent, "mosaic-maker"))
+}
+
+/// This cache as a build of `source_library` may use it: read-only if its folder lies inside
+/// `source_library`, since nothing is ever written inside a Source Library.
+pub fn AnalysisCache.kept_out_of(c: AnalysisCache, source_library: str) -> AnalysisCache needs { std.sys.Fs } {
+    // If either can't be resolved, play safe.
+    let inside = try {
+        within(std.sys.Fs.resolve(c.folder)?, std.sys.Fs.resolve(source_library)?).is_some()
+    } catch { _ => true }
+    AnalysisCache { folder: c.folder.clone(), writable: c.writable && !inside }
+}
+
+/// The cached Color Signature of the Source Image `id`, or `None` if there is none or it can't
+/// be read back.
+pub fn AnalysisCache.load(c: AnalysisCache, id: SourceImageId) -> Option<ColorSignature> needs { std.sys.Fs } {
+    let .Some(contents) = load_entry(c, .Signature, id) else { return .None }
+    ColorSignature.from_bytes(contents.view_of())
+}
+
+/// Keeps `signature` for the Source Image `id`. The cache only saves work, so a failure to
+/// write is ignored; the entry is recomputed next time.
+pub fn AnalysisCache.store(c: AnalysisCache, id: SourceImageId, signature: ColorSignature) needs { std.sys.Fs } {
+    store_entry(c, .Signature, id, signature.to_bytes().view_of())
+}
+
+/// The cached Thumbnail of the Source Image `id`, or `None` if there is none or it can't be
+/// read back.
+pub fn AnalysisCache.load_thumbnail(c: AnalysisCache, id: SourceImageId) -> Option<image.Image> needs { std.sys.Fs } {
+    let side = THUMBNAIL_SIZE.to_u64()
+    let .Some(rgb) = load_entry(c, .Thumbnail, id) else { return .None }
+    if rgb.len() != side * side * 3 { return .None }
+    let pixels: Vec<u8> = Vec.with_capacity(side * side * 4)
+    for i in 0..side * side { pixels.push_bytes([rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2], 255]) }
+    .Some(image.Image { w: THUMBNAIL_SIZE, h: THUMBNAIL_SIZE, pixels: move pixels })
+}
+
+/// Keeps `thumbnail` for the Source Image `id`, ignoring any failure like
+/// [[AnalysisCache.store]].
+pub fn AnalysisCache.store_thumbnail(c: AnalysisCache, id: SourceImageId, thumbnail: image.Image) needs { std.sys.Fs } {
+    let count = thumbnail.pixels.len() / 4
+    let rgb: Vec<u8> = Vec.with_capacity(count * 3)
+    for i in 0..count { rgb.push_bytes(thumbnail.pixels.view_of()[i * 4..i * 4 + 3]) }
+    store_entry(c, .Thumbnail, id, rgb.view_of())
+}
+
+/// Opens every entry of this kind. The version changes whenever its layout or contents do, so
+/// entries from older builds are recomputed rather than misread.
+priv fn entry_header(entry: CacheEntry, id: SourceImageId) -> Vec<u8> {
+    let header: Vec<u8> = []
+    match entry {
+        .Signature => header.push_bytes(b"MMCACHE2")
+        .Thumbnail => header.push_bytes(b"MMTHUMB1")
+    }
+    header.push_bytes(id.bytes)
+    header
+}
+
+priv fn entry_folder(c: AnalysisCache, entry: CacheEntry) -> str {
+    match entry {
+        .Signature => std.path.join(c.folder, "analysis")
+        .Thumbnail => std.path.join(c.folder, "thumbnails")
+    }
+}
+
+/// What the `entry` for `id` holds after its header, if it exists and is for `id`.
+priv fn load_entry(c: AnalysisCache, entry: CacheEntry, id: SourceImageId) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let contents = try { std.sys.Fs.read(std.path.join(entry_folder(c, entry), id.hex()))? } catch { _ => return .None }
+    let header = entry_header(entry, id)
+    if contents.len() < header.len() { return .None }
+    if !std.bytes.eq(contents.view_of()[0..header.len()], header.view_of()) { return .None }
+    contents.consume(header.len())
+    .Some(move contents)
+}
+
+priv fn store_entry(c: AnalysisCache, entry: CacheEntry, id: SourceImageId, contents: [u8]) needs { std.sys.Fs } {
+    if !c.writable { return }
+    let folder = entry_folder(c, entry)
+    let bytes = entry_header(entry, id)
+    bytes.push_bytes(contents)
+    let _ = try {
+        std.sys.Fs.make_dir_all(folder)?
+        // Written whole and then moved into place, so a concurrent build never reads half.
+        std.sys.Fs.write_atomic(std.path.join(folder, id.hex()), bytes.view_of())?
+    }
+}

@@ -1,0 +1,155 @@
+namespace mosaic_maker.core
+
+/// Which Source Image fills each Tile, and the Tiles where the Repeat Radius had to shrink.
+pub struct Assignment {
+    /// Row-major: the index into the Source Images filling each Tile.
+    pub tile_source_images: Vec<u64>
+    pub warnings: Vec<BuildWarning>
+}
+
+priv const UNFILLED: u64 = std.u64.MAX
+
+/// Fills each Tile with the Source Image whose Color Signature is closest to the Tile's,
+/// among those not already filling a Tile within `repeat_radius` (Chebyshev distance).
+///
+/// Tiles are visited in a random order drawn from `seed`, so no part of the Mosaic always
+/// gets first pick. When every Source Image is already used within the Repeat Radius, it
+/// shrinks one Tile at a time for that Tile alone, and a warning records the radius used.
+/// `tiles` is row-major; `on_tile` hears how many Tiles are filled so far and can stop the
+/// assignment by failing. Ties go to the earliest Source Image.
+pub fn assign<E>(
+    tiles_across: u32,
+    tiles: [ColorSignature],
+    source_images: [ColorSignature],
+    repeat_radius: u32,
+    seed: u64,
+    on_tile: u64 -> () fails E,
+) -> Assignment fails E {
+    let tile_count = tiles.len()
+    let across = tiles_across.to_u64()
+    let rows = tile_count / across
+    let radius_asked = repeat_radius.to_u64()
+    let filled: Vec<u64> = Vec.filled(tile_count, UNFILLED)
+    let warnings: Vec<BuildWarning> = []
+
+    // For the Tile being filled: the Chebyshev distance to the nearest Tile each Source
+    // Image already fills, valid only where `seen_on_visit` matches the current visit.
+    let nearest: Vec<u64> = Vec.filled(source_images.len(), 0)
+    let seen_on_visit: Vec<u64> = Vec.filled(source_images.len(), UNFILLED)
+    // How many Source Images are nearest at each distance. No Tile is further than the grid's
+    // longest side, so a larger Repeat Radius needs no more room.
+    let reach = std.num.min<u64>(radius_asked, std.num.max<u64>(across, rows))
+    let nearest_counts: Vec<u64> = Vec.filled(reach + 1, 0)
+
+    let order = visiting_order(tile_count, seed)
+    for visit in 0..tile_count {
+        let tile_index = order[visit]
+        let column = tile_index % across
+        let row = tile_index / across
+        for i in 0..nearest_counts.len() { nearest_counts[i] = 0 }
+        let first_column = if column > reach { column - reach } else { 0 }
+        let last_column = std.num.min<u64>(column + reach, across - 1)
+        let first_row = if row > reach { row - reach } else { 0 }
+        let last_row = std.num.min<u64>(row + reach, rows - 1)
+        for r in first_row..last_row + 1 {
+            for c in first_column..last_column + 1 {
+                let source_image = filled[r * across + c]
+                if source_image == UNFILLED { continue }
+                let distance = std.num.max<u64>(difference(column, c), difference(row, r))
+                if seen_on_visit[source_image] != visit {
+                    seen_on_visit[source_image] = visit
+                    nearest[source_image] = distance
+                    nearest_counts[distance] += 1
+                } else if distance < nearest[source_image] {
+                    nearest_counts[nearest[source_image]] -= 1
+                    nearest[source_image] = distance
+                    nearest_counts[distance] += 1
+                }
+            }
+        }
+
+        // The widest radius that still leaves some Source Image free. Nothing is nearer
+        // than 1, so a radius of 0 always does.
+        let radius = radius_asked
+        let blocked: u64 = 0
+        for distance in 1..reach + 1 {
+            blocked += nearest_counts[distance]
+            if blocked == source_images.len() {
+                radius = distance - 1
+                break
+            }
+        }
+        if radius < radius_asked {
+            warnings.push(.RepeatRadiusRelaxed {
+                tile: Tile { column: column.to_u32(), row: row.to_u32() }
+                repeat_radius: radius.to_u32()
+            })
+        }
+
+        let wanted = tiles[tile_index]
+        let chosen = UNFILLED
+        let closest: f32 = 0.0
+        for source_image in 0..source_images.len() {
+            if seen_on_visit[source_image] == visit && nearest[source_image] <= radius { continue }
+            let distance = source_images[source_image].distance(wanted)
+            if chosen == UNFILLED || distance < closest {
+                chosen = source_image
+                closest = distance
+            }
+        }
+        filled[tile_index] = chosen
+        on_tile(visit + 1)?
+    }
+    Assignment { tile_source_images: move filled, warnings: move warnings }
+}
+
+@inline
+priv fn difference(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// The Tile indices `0..tile_count` shuffled by `seed`. The shuffle is written out here,
+/// rather than taken from a library, so a seed gives the same order in every version, and the
+/// same order as the Rust Mosaic Maker.
+pub fn visiting_order(tile_count: u64, seed: u64) -> Vec<u64> {
+    let random = SplitMix64 { state: seed }
+    let order: Vec<u64> = Vec.with_capacity(tile_count)
+    for i in 0..tile_count { order.push(i) }
+    let i = tile_count
+    while i > 1 {
+        i -= 1
+        let j = random.below(i + 1)
+        let held = order[i]
+        order[i] = order[j]
+        order[j] = held
+    }
+    order
+}
+
+/// A small, fast pseudo-random number generator (Steele, Lea & Flood's SplitMix64).
+@derive(Copy)
+priv struct SplitMix64 { state: u64 }
+
+@overflow(wrap)
+priv fn SplitMix64.next(mut r: SplitMix64) -> u64 {
+    r.state += 0x9e37_79b9_7f4a_7c15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+/// A number in `0..bound`, nearly uniform for any `bound` far below 2⁶⁴.
+priv fn SplitMix64.below(mut r: SplitMix64, bound: u64) -> u64 { high_product(r.next(), bound) }
+
+/// The high 64 bits of the 128-bit product `a * b`.
+@overflow(wrap)
+priv fn high_product(a: u64, b: u64) -> u64 {
+    let low_mask: u64 = 0xffff_ffff
+    let a_low = a & low_mask
+    let a_high = a >> 32
+    let b_low = b & low_mask
+    let b_high = b >> 32
+    let low = a_low * b_low
+    let middle = a_high * b_low + (low >> 32)
+    let other = a_low * b_high + (middle & low_mask)
+    a_high * b_high + (middle >> 32) + (other >> 32)
+}

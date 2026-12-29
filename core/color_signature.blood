@@ -1,0 +1,130 @@
+namespace mosaic_maker.core
+
+/// A Color Signature divides a square region into `GRID` × `GRID` parts.
+priv const GRID: u64 = 3
+
+/// The number of bytes in [[ColorSignature.to_bytes]].
+pub const SIGNATURE_BYTES: u64 = 108
+
+/// A color in CIELAB (D65).
+@derive(Copy, Eq, Show)
+pub struct Lab { pub l: f32, pub a: f32, pub b: f32 }
+
+/// The color layout of a square region: the average color of each part of a grid laid over
+/// it, in CIELAB.
+@derive(Copy, Eq, Show)
+pub struct ColorSignature { pub parts: [Lab; 9] }
+
+/// Pixel indices from `first` up to but not including `end`.
+@derive(Copy)
+priv struct Span { first: u64, end: u64 }
+
+priv fn lab_curve(t: f32) -> f32 {
+    let delta: f32 = 6.0 / 29.0
+    if t > delta * delta * delta { std.f32.cbrt(t) } else { t / (3.0 * delta * delta) + 4.0 / 29.0 }
+}
+
+priv fn lab_from_linear(r: f32, g: f32, b: f32) -> Lab {
+    let x: f32 = 0.4124564 * r + 0.3575761 * g + 0.1804375 * b
+    let y: f32 = 0.2126729 * r + 0.7151522 * g + 0.072175 * b
+    let z: f32 = 0.0193339 * r + 0.119192 * g + 0.9503041 * b
+    let fx = lab_curve(x / 0.95047)
+    let fy = lab_curve(y)
+    let fz = lab_curve(z / 1.08883)
+    Lab { l: 116.0 * fy - 16.0, a: 500.0 * (fx - fy), b: 200.0 * (fy - fz) }
+}
+
+/// The linear-light value of each 8-bit sRGB level.
+pub fn linear_levels() -> [f32; 256] {
+    let levels = [0.0f32; 256]
+    for i in 0..256u64 {
+        let c: f32 = i.to_f32() / 255.0
+        levels[i] = if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) }
+    }
+    levels
+}
+
+/// Perceptual distance (CIE76 ΔE).
+@inline
+priv fn lab_distance(p: Lab, q: Lab) -> f32 {
+    let dl = p.l - q.l
+    let da = p.a - q.a
+    let db = p.b - q.b
+    std.f32.sqrt(dl * dl + da * da + db * db)
+}
+
+/// The pixel indices whose centers fall in `[start, start + length)`. When the span is
+/// narrower than a pixel and contains no center, the pixel under its midpoint stands in.
+priv fn pixel_span(start: f64, length: f64, limit: u64) -> Span {
+    let first = std.f64.max((start - 0.5).ceil(), 0.0).to_u64()
+    let end = std.num.min<u64>(std.f64.max((start + length - 0.5).ceil(), 0.0).to_u64(), limit)
+    if first < end { return Span { first, end } }
+    let middle = std.num.min<u64>((start + length / 2.0).to_u64(), limit - 1)
+    Span { first: middle, end: middle + 1 }
+}
+
+priv fn average_color(picture: image.Image, columns: Span, rows: Span, linear: [f32]) -> Lab {
+    let pixels = picture.pixels.view_of()
+    let width = picture.w.to_u64()
+    let red: f64 = 0.0
+    let green: f64 = 0.0
+    let blue: f64 = 0.0
+    for y in rows.first..rows.end {
+        for x in columns.first..columns.end {
+            let at = (y * width + x) * 4
+            red += linear[pixels[at].to_u64()].to_f64()
+            green += linear[pixels[at + 1].to_u64()].to_f64()
+            blue += linear[pixels[at + 2].to_u64()].to_f64()
+        }
+    }
+    let count = ((columns.end - columns.first) * (rows.end - rows.first)).to_f64()
+    lab_from_linear((red / count).to_f32(), (green / count).to_f32(), (blue / count).to_f32())
+}
+
+/// The Color Signature of the square of `picture` with top-left corner (`left`, `top`) and side
+/// `side`, all in pixels. A pixel belongs to whichever part contains its center. `linear` is
+/// [[linear_levels]].
+pub fn ColorSignature.of_square(picture: image.Image, left: f64, top: f64, side: f64, linear: [f32]) -> ColorSignature {
+    let part = side / GRID.to_f64()
+    let parts = [Lab { l: 0.0, a: 0.0, b: 0.0 }; 9]
+    for i in 0..GRID * GRID {
+        let columns = pixel_span(left + (i % GRID).to_f64() * part, part, picture.w.to_u64())
+        let rows = pixel_span(top + (i / GRID).to_f64() * part, part, picture.h.to_u64())
+        parts[i] = average_color(picture, columns, rows, linear)
+    }
+    ColorSignature { parts }
+}
+
+/// The Color Signature as little-endian floats, for the analysis cache.
+pub fn ColorSignature.to_bytes(s: ColorSignature) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(SIGNATURE_BYTES)
+    for part in s.parts {
+        out.push_u32_le(part.l.to_bits())
+        out.push_u32_le(part.a.to_bits())
+        out.push_u32_le(part.b.to_bits())
+    }
+    out
+}
+
+/// Reads back [[ColorSignature.to_bytes]], or `None` if `bytes` is the wrong length.
+pub fn ColorSignature.from_bytes(bytes: [u8]) -> Option<ColorSignature> {
+    if bytes.len() != SIGNATURE_BYTES { return .None }
+    let parts = [Lab { l: 0.0, a: 0.0, b: 0.0 }; 9]
+    for i in 0..9u64 {
+        parts[i] = Lab {
+            l: std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 12))
+            a: std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 12 + 4))
+            b: std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 12 + 8))
+        }
+    }
+    .Some(ColorSignature { parts })
+}
+
+/// How different two Color Signatures look: the sum of the perceptual distances between their
+/// corresponding parts.
+@inline
+pub fn ColorSignature.distance(s: ColorSignature, other: ColorSignature) -> f32 {
+    let total: f32 = 0.0
+    for i in 0..9u64 { total += lab_distance(s.parts[i], other.parts[i]) }
+    total
+}

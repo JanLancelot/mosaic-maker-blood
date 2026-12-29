@@ -1,0 +1,119 @@
+namespace mosaic_maker.core
+
+/// A Source Image together with its analysis.
+pub struct AnalysedSourceImage {
+    pub id: SourceImageId
+    /// Every file in the Source Library holding the Source Image, relative to it and in path
+    /// order. Never empty; the first is where it was last found.
+    pub paths: Vec<str>
+    pub color_signature: ColorSignature
+    /// Whether `color_signature` was read from the [[AnalysisCache]] rather than computed.
+    pub from_cache: bool
+}
+
+/// Reads the file at `relative_path` in `source_library` and analyses it, or reuses its
+/// analysis from `cache`, or says why it can't be a Source Image. A fresh analysis also
+/// leaves the Source Image's Thumbnail in `cache`, while the file is decoded anyway.
+pub fn analyse_file(source_library: str, relative_path: str, cache: AnalysisCache, linear: [f32]) -> Result<AnalysedSourceImage, SkipReason> needs { std.sys.Fs } {
+    let contents = try { std.sys.Fs.read(std.path.join(source_library, relative_path))? } catch {
+        e => return .Err(.Unreadable(why_unreadable(e.kind)))
+    }
+    let id = SourceImageId.of_contents(contents.view_of())
+    let paths: Vec<str> = [relative_path.clone()]
+    if cache.load(id) is .Some(color_signature) {
+        return .Ok(AnalysedSourceImage { id, paths: move paths, color_signature, from_cache: true })
+    }
+    let decoded = decode_picture(contents.view_of())
+    match move decoded {
+        .Err(reason) => .Err(move reason)
+        .Ok(picture) => {
+            let square = center_square(move picture)
+            let color_signature = ColorSignature.of_square(square, 0.0, 0.0, square.w.to_f64(), linear)
+            cache.store(id, color_signature)
+            if (try scaled(move square, THUMBNAIL_SIZE, THUMBNAIL_SIZE)).ok() is .Some(thumbnail) {
+                cache.store_thumbnail(id, thumbnail)
+            }
+            .Ok(AnalysedSourceImage { id, paths: move paths, color_signature, from_cache: false })
+        }
+    }
+}
+
+/// The Thumbnail of the Source Image `id`, last found at `path`: from `cache`, or made afresh
+/// from the file and kept in `cache`. `None` if the file no longer holds that Source Image.
+pub fn thumbnail_of(path: str, id: SourceImageId, cache: AnalysisCache) -> Option<image.Image> needs { std.sys.Fs } {
+    if cache.load_thumbnail(id) is .Some(kept) { return .Some(move kept) }
+    let .Some(thumbnail) = original_as_tile(path, id, THUMBNAIL_SIZE) else { return .None }
+    cache.store_thumbnail(id, thumbnail)
+    .Some(move thumbnail)
+}
+
+/// The Original of the Source Image `id`, last found at `path`, shown on white and scaled down
+/// to fit within `max_side` pixels square, or `None` if it is unreachable. Unlike a Thumbnail it
+/// is not cropped.
+pub fn read_original(path: str, id: SourceImageId, max_side: u32) -> Option<image.Image> needs { std.sys.Fs } {
+    let .Some(picture) = read_if_still(path, id) else { return .None }
+    let .Some((w, h)) = fitted_size(picture.w, picture.h, max_side) else { return .Some(move picture) }
+    (try scaled(move picture, w, h)).ok()
+}
+
+/// The Original of the Source Image `id`, last found at `path`, as a Tile shows it:
+/// center-cropped and scaled to `side` pixels square. `None` if it is unreachable.
+pub fn original_as_tile(path: str, id: SourceImageId, side: u32) -> Option<image.Image> needs { std.sys.Fs } {
+    let .Some(picture) = read_if_still(path, id) else { return .None }
+    (try scaled(center_square(move picture), side, side)).ok()
+}
+
+/// The picture in the file at `path`, if it can be read and still holds the Source Image `id`.
+priv fn read_if_still(path: str, id: SourceImageId) -> Option<image.Image> needs { std.sys.Fs } {
+    let contents = try { std.sys.Fs.read(path)? } catch { _ => return .None }
+    if SourceImageId.of_contents(contents.view_of()) != id { return .None }
+    let decoded = decode_picture(contents.view_of())
+    match move decoded {
+        .Ok(picture) => .Some(move picture)
+        .Err(_) => .None
+    }
+}
+
+/// Decodes a JPEG, PNG or WebP file, with any transparency shown on white (ADR 0002).
+pub fn decode_picture(contents: [u8]) -> Result<image.Image, SkipReason> {
+    let .Some(format) = format_named(contents) else { return .Err(.NotAnImage) }
+    if format == "HEIC" { return .Err(.Heic) }
+    if format != "Jpeg" && format != "Png" && format != "WebP" { return .Err(.UnsupportedFormat(format)) }
+    let caps = image.Caps { max_pixels: image.MAX_RASTER_PIXELS, max_chunks: std.u32.MAX.to_u64() }
+    let picture = try { image.decode(contents, caps)? } catch {
+        image.Error.Unsupported => return .Err(.UnsupportedFormat(format))
+        image.Error.Malformed => return .Err(.Corrupt("its contents are damaged or incomplete"))
+        image.Error.PixelLimit { w, h } => return .Err(.Corrupt("$w × $h is more than 67 megapixels"))
+    }
+    on_white(mut picture)
+    .Ok(move picture)
+}
+
+/// The picture format `contents` open like, or `None` if it isn't one Mosaic Maker knows of.
+priv fn format_named(contents: [u8]) -> Option<str> {
+    if opens_with(contents, 0, b"\x89PNG\r\n\x1a\n") { return .Some("Png") }
+    if opens_with(contents, 0, b"\xff\xd8\xff") { return .Some("Jpeg") }
+    if opens_with(contents, 0, b"RIFF") && opens_with(contents, 8, b"WEBP") { return .Some("WebP") }
+    if opens_with(contents, 0, b"GIF87a") || opens_with(contents, 0, b"GIF89a") { return .Some("Gif") }
+    if opens_with(contents, 0, b"MM\x00\x2a") || opens_with(contents, 0, b"II\x2a\x00") { return .Some("Tiff") }
+    if opens_with(contents, 0, b"DDS ") { return .Some("Dds") }
+    if opens_with(contents, 0, b"BM") { return .Some("Bmp") }
+    if opens_with(contents, 0, b"\x00\x00\x01\x00") { return .Some("Ico") }
+    if opens_with(contents, 0, b"#?RADIANCE") { return .Some("Hdr") }
+    if opens_with(contents, 0, b"\x76\x2f\x31\x01") { return .Some("OpenExr") }
+    if opens_with(contents, 0, b"farbfeld") { return .Some("Farbfeld") }
+    if opens_with(contents, 0, b"qoif") { return .Some("Qoi") }
+    if contents.len() >= 2 && contents[0] == 'P' && contents[1] >= '1' && contents[1] <= '7' { return .Some("Pnm") }
+    if opens_with(contents, 4, b"ftyp") {
+        if opens_with(contents, 8, b"avif") { return .Some("Avif") }
+        // An ISO media file naming a HEIF brand.
+        for brand in [b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"mif1", b"msf1"] {
+            if opens_with(contents, 8, brand) { return .Some("HEIC") }
+        }
+    }
+    .None
+}
+
+priv fn opens_with(contents: [u8], at: u64, mark: [u8]) -> bool {
+    contents.len() >= at + mark.len() && std.bytes.eq(contents[at..at + mark.len()], mark)
+}

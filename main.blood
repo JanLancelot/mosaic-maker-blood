@@ -1,0 +1,18 @@
+/// Mosaic Maker: builds a Mosaic of a Target Image out of the pictures in a Source Library.
+namespace mosaic_maker
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Live } {
+        let window = app.App.new(app.Setup {
+            target_image: .None
+            source_library: .None
+            settings: core.BuildSettings {
+                tiles_across: app.DEFAULT_TILES_ACROSS
+                repeat_radius: core.DEFAULT_REPEAT_RADIUS
+                seed: 0
+            }
+        })
+        window.update(.Randomise)
+        app.run_window(move window, core.AnalysisCache.in_user_cache_folder())
+    }
+}

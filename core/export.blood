@@ -1,0 +1,155 @@
+namespace mosaic_maker.core
+
+/// The most pixels an exported PNG may have: a gigapixel.
+pub const MAX_EXPORT_PIXELS: u64 = 1_073_741_824
+
+/// What an export says beyond the PNG itself.
+@derive(Eq, Show)
+pub struct ExportReport {
+    /// The Tiles drawn from their Source Image's Thumbnail because its Original is
+    /// unreachable, row by row.
+    pub tiles_from_thumbnails: Vec<Tile>
+}
+
+/// Why a Mosaic couldn't be exported.
+@derive(Eq, Show)
+pub enum ExportError {
+    NoTileSize
+    TooLarge { tile_size: u32 }
+    Write(str)
+    Cancelled
+}
+
+pub fn ExportError.message(e: ExportError) -> str {
+    match e {
+        .NoTileSize => "the Tile Size must be at least 1 px"
+        .TooLarge(tile_size) => "at a Tile Size of $tile_size px the PNG would be over a gigapixel; use a smaller Tile Size"
+        .Write(reason) => "the PNG couldn't be written ($reason)"
+        .Cancelled => "the Export was cancelled"
+    }
+}
+
+/// The width and height in pixels of an Export at `tile_size`, or `None` if it would have more
+/// than [[MAX_EXPORT_PIXELS]].
+pub fn Mosaic.export_size(m: Mosaic, tile_size: u32) -> Option<(u64, u64)> {
+    let width = m.tiles_across().to_u64() * tile_size.to_u64()
+    let height = m.rows.to_u64() * tile_size.to_u64()
+    // Either side alone being over the limit also keeps their product from overflowing.
+    if width > MAX_EXPORT_PIXELS || height > MAX_EXPORT_PIXELS || width * height > MAX_EXPORT_PIXELS { return .None }
+    .Some((width, height))
+}
+
+/// A Source Image as its Tiles are drawn, and whether that comes from its Thumbnail since its
+/// Original is unreachable.
+priv struct DrawnSourceImage { picture: image.Image, from_thumbnail: bool }
+
+/// Writes an Export of the Mosaic to a PNG at `path`, at Tile Size `tile_size`, replacing any
+/// file there. Each Tile is drawn from its Source Image's Original where that is reachable, and
+/// from its Thumbnail where it isn't. Rows of Tiles are written as they are drawn, so the whole
+/// picture is never in memory.
+///
+/// `on_progress` is called as each stage starts and as work completes; returning `false` from it
+/// stops the Export with [[ExportError.Cancelled]], leaving any file at `path` as it was.
+pub fn Mosaic.export_png(m: Mosaic, path: str, tile_size: u32, on_progress: Progress -> bool) -> ExportReport needs { std.sys.Fs, std.tasks.Tasks } fails { ExportError } {
+    if tile_size == 0 { fail .NoTileSize }
+    let .Some((width, height)) = m.export_size(tile_size) else { fail .TooLarge { tile_size } }
+
+    let drawn = try {
+        in_parallel(m.source_images, .ReadingOriginals, on_progress, { source_image =>
+            draw_source_image(m.path_of(source_image), source_image, tile_size)
+        })?
+    } catch { _ => fail .Cancelled }
+    let pictures: Vec<image.Image> = Vec.with_capacity(drawn.len())
+    let from_thumbnail: Vec<bool> = Vec.with_capacity(drawn.len())
+    for source_image in move drawn {
+        from_thumbnail.push(source_image.from_thumbnail)
+        pictures.push(move source_image.picture)
+    }
+    let tiles_from_thumbnails: Vec<Tile> = []
+    for i in 0..m.tile_source_images.len() {
+        if from_thumbnail[m.tile_source_images[i]] { tiles_from_thumbnails.push(m.tile(i)) }
+    }
+
+    let tile_count = m.tile_source_images.len()
+    try {
+        write_replacing<ExportError>(path) { file =>
+            if !on_progress(Progress { stage: .WritingTiles, done: 0, total: tile_count }) { fail .Cancelled }
+            let png = PngWriter.new(width.to_u32(), height.to_u32())
+            for row in 0..m.rows {
+                let drawn_row = draw_row(m, pictures, tile_size, row)
+                png.push_rows(drawn_row.view_of())
+                write_part(file, png.take())?
+                let done = (row + 1).to_u64() * m.tiles_across().to_u64()
+                if !on_progress(Progress { stage: .WritingTiles, done, total: tile_count }) { fail .Cancelled }
+            }
+            png.finish()
+            write_part(file, png.take())?
+        }?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Write(why_unwritable(kind))
+        e => fail e
+    }
+    ExportReport { tiles_from_thumbnails: move tiles_from_thumbnails }
+}
+
+priv fn write_part(file: std.os.Fd, part: Vec<u8>) needs { std.sys.Fs } fails { ExportError } {
+    try { std.sys.Fs.write_all(file, part.view_of())? } catch { e => fail .Write(why_unwritable(e.kind)) }
+}
+
+priv fn draw_source_image(path: str, source_image: SourceImage, tile_size: u32) -> DrawnSourceImage needs { std.sys.Fs } {
+    if original_as_tile(path, source_image.id, tile_size) is .Some(picture) {
+        return DrawnSourceImage { picture: move picture, from_thumbnail: false }
+    }
+    DrawnSourceImage { picture: drawn_thumbnail(source_image, tile_size), from_thumbnail: true }
+}
+
+/// The Thumbnail of `source_image` scaled to `side` pixels square.
+priv fn drawn_thumbnail(source_image: SourceImage, side: u32) -> image.Image {
+    // A square of a sane size always scales, so the fallback is never seen.
+    scaled(source_image.thumbnail.clone(), side, side) ?? solid(side, side, 255, 255, 255)
+}
+
+/// One row of Tiles as RGBA pixels, each Tile `side` pixels square and drawn as the one of
+/// `pictures` for the Source Image filling it.
+priv fn draw_row(m: Mosaic, pictures: [image.Image], side: u32, row: u32) -> Vec<u8> {
+    let across = m.tiles_across().to_u64()
+    let first = row.to_u64() * across
+    let tile_bytes = side.to_u64() * 4
+    let pixels: Vec<u8> = Vec.with_capacity(across * tile_bytes * side.to_u64())
+    for y in 0..side.to_u64() {
+        for column in 0..across {
+            let source = pictures[m.tile_source_images[first + column]].pixels.view_of()
+            pixels.push_bytes(source[y * tile_bytes..(y + 1) * tile_bytes])
+        }
+    }
+    pixels
+}
+
+/// Every Source Image's Thumbnail scaled to `side` pixels square.
+priv fn drawn_thumbnails(m: Mosaic, side: u32) -> Vec<image.Image> needs { std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(m.source_images, 8, { source_image => drawn_thumbnail(source_image, side) })
+}
+
+priv fn draw_whole(m: Mosaic, side: u32) -> image.Image needs { std.tasks.Tasks } {
+    let pictures = drawn_thumbnails(m, side)
+    let w = m.tiles_across() * side
+    let h = m.rows * side
+    let pixels: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    for row in 0..m.rows { pixels.push_bytes(draw_row(m, pictures, side, row).view_of()) }
+    image.Image { w, h, pixels: move pixels }
+}
+
+/// The Mosaic drawn with each Tile [[RENDERED_TILE_SIZE]] pixels square.
+pub fn Mosaic.rendered(m: Mosaic) -> image.Image needs { std.tasks.Tasks } { draw_whole(m, RENDERED_TILE_SIZE) }
+
+/// The Mosaic as [[Mosaic.rendered]] draws it, with smaller Tiles if it would otherwise be more
+/// than `max_side` pixels wide or high. Tiles are a whole number of pixels, so it may be a little
+/// smaller than `max_side`.
+pub fn Mosaic.rendered_within(m: Mosaic, max_side: u32) -> image.Image needs { std.tasks.Tasks } {
+    let longest = std.num.max<u32>(m.tiles_across(), m.rows)
+    let side = std.num.clamp<u32>(max_side / longest, 1, RENDERED_TILE_SIZE)
+    let whole = draw_whole(m, side)
+    // Only a Mosaic with more Tiles on a side than `max_side` is still too large.
+    let .Some((w, h)) = fitted_size(whole.w, whole.h, max_side) else { return whole }
+    image.resample(whole, w, h, .Bilinear) ?? solid(1, 1, 255, 255, 255)
+}

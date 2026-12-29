@@ -1,0 +1,171 @@
+namespace mosaic_maker.core
+
+/// The smallest a Tile can be zoomed out to.
+pub const MIN_TILE_SIDE: f32 = 0.25
+/// The largest a Tile can be zoomed in to.
+pub const MAX_TILE_SIDE: f32 = 1024.0
+
+/// A point on screen, in the units the app draws in, with y growing downwards.
+@derive(Copy, Eq, Show)
+pub struct ScreenPoint { pub x: f32, pub y: f32 }
+
+/// An axis-aligned rectangle on screen, from its top-left corner `min` to its bottom-right
+/// corner `max`.
+@derive(Copy, Eq, Show)
+pub struct ScreenRect { pub min: ScreenPoint, pub max: ScreenPoint }
+
+/// The Tiles in columns `first_column..end_column` of rows `first_row..end_row`.
+@derive(Copy, Eq, Show)
+pub struct TileRange { pub first_column: u32, pub end_column: u32, pub first_row: u32, pub end_row: u32 }
+
+pub fn TileRange.count(r: TileRange) -> u64 {
+    if r.end_column <= r.first_column || r.end_row <= r.first_row { return 0 }
+    (r.end_column - r.first_column).to_u64() * (r.end_row - r.first_row).to_u64()
+}
+
+/// How a Mosaic is panned and zoomed on screen: where its Tiles are drawn, and which Tile
+/// sits under a point.
+@derive(Copy, Eq, Show)
+pub struct Viewport {
+    tiles_across: u32
+    rows: u32
+    /// Where the Mosaic's top-left corner is drawn.
+    origin: ScreenPoint
+    /// The side of one Tile on screen.
+    tile_side: f32
+}
+
+priv fn clamped(x: f32, low: f32, high: f32) -> f32 { std.f32.min(std.f32.max(x, low), high) }
+
+/// A viewport showing the whole of a Mosaic of `tiles_across` × `rows` Tiles as large as fits
+/// in `screen`, centered.
+pub fn Viewport.fitting(tiles_across: u32, rows: u32, screen: ScreenRect) -> Viewport {
+    let width = screen.max.x - screen.min.x
+    let height = screen.max.y - screen.min.y
+    let across = tiles_across.to_f32()
+    let down = rows.to_f32()
+    let tile_side = clamped(std.f32.min(width / across, height / down), MIN_TILE_SIDE, MAX_TILE_SIDE)
+    let origin = ScreenPoint {
+        x: screen.min.x + (width - tile_side * across) / 2.0
+        y: screen.min.y + (height - tile_side * down) / 2.0
+    }
+    Viewport { tiles_across, rows, origin, tile_side }
+}
+
+/// The side of one Tile on screen.
+pub fn Viewport.side(v: Viewport) -> f32 { v.tile_side }
+
+/// Where the whole Mosaic is drawn.
+pub fn Viewport.mosaic_rect(v: Viewport) -> ScreenRect {
+    ScreenRect { min: v.origin, max: screen_point(v, v.tiles_across.to_f32(), v.rows.to_f32()) }
+}
+
+/// The Tile under `point`, or `None` if `point` is off the Mosaic.
+pub fn Viewport.tile_at(v: Viewport, point: ScreenPoint) -> Option<Tile> {
+    let column = ((point.x - v.origin.x) / v.tile_side).floor()
+    let row = ((point.y - v.origin.y) / v.tile_side).floor()
+    let on_mosaic = column >= 0.0 && column < v.tiles_across.to_f32() && row >= 0.0 && row < v.rows.to_f32()
+    if !on_mosaic { return .None }
+    // Rounding can put a point on a Tile's very edge into its neighbour; settle such points
+    // the same way `tile_rect` draws them.
+    let tile = Tile { column: column.to_u32(), row: row.to_u32() }
+    let rect = v.tile_rect(tile)
+    .Some(Tile {
+        column: nudged(tile.column, point.x, rect.min.x, rect.max.x, v.tiles_across)
+        row: nudged(tile.row, point.y, rect.min.y, rect.max.y, v.rows)
+    })
+}
+
+/// `index`, or the neighbour that is drawn at `coordinate` when it lies outside `min..max`.
+priv fn nudged(index: u32, coordinate: f32, min: f32, max: f32, count: u32) -> u32 {
+    if coordinate < min && index > 0 { return index - 1 }
+    if coordinate >= max && index + 1 < count { return index + 1 }
+    index
+}
+
+/// Where `tile` is drawn. Neighbouring Tiles share their edges exactly.
+pub fn Viewport.tile_rect(v: Viewport, tile: Tile) -> ScreenRect {
+    ScreenRect {
+        min: screen_point(v, tile.column.to_f32(), tile.row.to_f32())
+        max: screen_point(v, (tile.column + 1).to_f32(), (tile.row + 1).to_f32())
+    }
+}
+
+/// The Tiles drawn at least partly inside `screen`.
+pub fn Viewport.visible_tiles(v: Viewport, screen: ScreenRect) -> TileRange {
+    TileRange {
+        first_column: tile_edge(v, screen.min.x - v.origin.x, v.tiles_across).floor().to_u32()
+        end_column: tile_edge(v, screen.max.x - v.origin.x, v.tiles_across).ceil().to_u32()
+        first_row: tile_edge(v, screen.min.y - v.origin.y, v.rows).floor().to_u32()
+        end_row: tile_edge(v, screen.max.y - v.origin.y, v.rows).ceil().to_u32()
+    }
+}
+
+priv fn tile_edge(v: Viewport, position: f32, count: u32) -> f32 {
+    clamped(position / v.tile_side, 0.0, count.to_f32())
+}
+
+/// Zooms by `factor` (above 1 zooms in) while keeping the spot under `point` where it is.
+/// The zoom stops at [[MIN_TILE_SIDE]] and [[MAX_TILE_SIDE]].
+pub fn Viewport.zoom_about(mut v: Viewport, point: ScreenPoint, factor: f32) {
+    let tile_side = clamped(v.tile_side * factor, MIN_TILE_SIDE, MAX_TILE_SIDE)
+    let applied = tile_side / v.tile_side
+    v.origin = ScreenPoint {
+        x: point.x - (point.x - v.origin.x) * applied
+        y: point.y - (point.y - v.origin.y) * applied
+    }
+    v.tile_side = tile_side
+}
+
+/// Moves the Mosaic by `dx` across and `dy` down the screen.
+pub fn Viewport.pan(mut v: Viewport, dx: f32, dy: f32) {
+    v.origin = ScreenPoint { x: v.origin.x + dx, y: v.origin.y + dy }
+}
+
+/// Moves the Mosaic just far enough for the middle of `screen` to be on it, so that it can't be
+/// panned out of sight and any Tile can still be brought to the middle.
+pub fn Viewport.keep_in(mut v: Viewport, screen: ScreenRect) {
+    let whole = v.mosaic_rect()
+    let middle = middle_of(screen)
+    v.pan(
+        clamped(0.0, middle.x - whole.max.x, middle.x - whole.min.x),
+        clamped(0.0, middle.y - whole.max.y, middle.y - whole.min.y),
+    )
+}
+
+/// Moves the Mosaic just far enough to show all of `tile` in `screen`, `margin` from its edges. A
+/// Tile too large for that is centered.
+pub fn Viewport.reveal(mut v: Viewport, tile: Tile, screen: ScreenRect, margin: f32) {
+    let r = v.tile_rect(tile)
+    v.pan(
+        shift_into(r.min.x, r.max.x, screen.min.x + margin, screen.max.x - margin),
+        shift_into(r.min.y, r.max.y, screen.min.y + margin, screen.max.y - margin),
+    )
+}
+
+/// The Tile `columns` across and `rows` down from `tile`, stopping at the Mosaic's edges.
+pub fn Viewport.tile_from(v: Viewport, tile: Tile, columns: i32, rows: i32) -> Tile {
+    Tile { column: moved(tile.column, columns, v.tiles_across), row: moved(tile.row, rows, v.rows) }
+}
+
+priv fn moved(index: u32, by: i32, count: u32) -> u32 {
+    std.num.clamp<i64>(index.to_i64() + by.to_i64(), 0, count.to_i64() - 1).to_u32()
+}
+
+/// How far to move `min..max` for it to lie within `low..high`, or be centered there if it is longer.
+priv fn shift_into(min: f32, max: f32, low: f32, high: f32) -> f32 {
+    if max - min > high - low { return (low + high - min - max) / 2.0 }
+    if min < low { return low - min }
+    if max > high { return high - max }
+    0.0
+}
+
+/// The same Mosaic, whole and centered in `screen` as [[Viewport.fitting]] shows it.
+pub fn Viewport.refitted(v: Viewport, screen: ScreenRect) -> Viewport { Viewport.fitting(v.tiles_across, v.rows, screen) }
+
+pub fn middle_of(r: ScreenRect) -> ScreenPoint { ScreenPoint { x: (r.min.x + r.max.x) / 2.0, y: (r.min.y + r.max.y) / 2.0 } }
+
+/// The screen point at `column`, `row` in Tile units from the Mosaic's top-left corner.
+priv fn screen_point(v: Viewport, column: f32, row: f32) -> ScreenPoint {
+    ScreenPoint { x: v.origin.x + column * v.tile_side, y: v.origin.y + row * v.tile_side }
+}

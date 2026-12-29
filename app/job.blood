@@ -1,0 +1,43 @@
+namespace mosaic_maker.app
+
+/// Runs `job` to its end, passing what it reports to `report`. Returning `false` for its progress
+/// cancels it. Only the jobs for which [[Operation.can_be_cancelled]] report any.
+pub fn run_job(move job: Job, cache: mosaic_maker.core.AnalysisCache, report: (move Event) -> bool) needs { std.sys.Fs, std.tasks.Tasks } {
+    let last: Event = match move job {
+        .Build { target_image, source_library, settings } => {
+            let result = try mosaic_maker.core.build(target_image, source_library, settings, cache, { progress => report(.Progress(progress)) })
+            match move result {
+                .Ok(mosaic_maker.core.Built { mosaic, report: worked_around }) => {
+                    let rendered = mosaic.rendered_within(MAX_CANVAS_PICTURE_SIDE)
+                    .ShowingMosaic { mosaic: move mosaic, rendered: move rendered, report: .Some(move worked_around), outcome: .Built }
+                }
+                .Err(e) => if e is .Cancelled { .Cancelled } else { .Failed { reason: e.message(), skipped_files: e.skipped_files() } }
+            }
+        }
+        .Open { path } => match try mosaic_maker.core.open_mosaic(path) {
+            .Ok(mosaic) => {
+                let rendered = mosaic.rendered_within(MAX_CANVAS_PICTURE_SIDE)
+                .ShowingMosaic { mosaic: move mosaic, rendered: move rendered, report: .None, outcome: .Opened { path: move path } }
+            }
+            .Err(e) => failed(e.message())
+        }
+        .Save { mosaic, path } => match try mosaic.save(path) {
+            .Ok(_) => .Finished(.Saved { path: move path })
+            .Err(e) => failed(e.reason)
+        }
+        .Export { mosaic, path, tile_size } => {
+            let result = try mosaic.export_png(path, tile_size, { progress => report(.Progress(progress)) })
+            match move result {
+                .Ok(exported) => .Finished(.Exported { path: path.clone(), report: move exported })
+                .Err(e) => if e == mosaic_maker.core.ExportError.Cancelled { .Cancelled } else { failed(e.message()) }
+            }
+        }
+        .SaveCreditsList { mosaic, path } => match try mosaic.save_credits_list(path) {
+            .Ok(_) => .Finished(.SavedCreditsList { path: move path })
+            .Err(e) => failed("$e")
+        }
+    }
+    let _ = report(move last)
+}
+
+priv fn failed(reason: str) -> Event { .Failed { reason: reason.clone(), skipped_files: [] } }

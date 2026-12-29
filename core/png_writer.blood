@@ -1,0 +1,288 @@
+namespace mosaic_maker.core
+
+// A PNG encoder that takes rows as they are drawn. `image.png_encode` needs the whole picture at
+// once and stops at 67 megapixels; an Export may have a gigapixel. Rows are compressed with
+// runs and Huffman codes only (zlib's Z_RLE), which suits filtered photographs.
+
+priv const BLOCK_BYTES: u64 = 131_072
+priv const LENGTH_SYMBOLS: u64 = 286
+priv const END_OF_BLOCK: u64 = 256
+
+/// An RGB PNG being written. Take what is ready with [[PngWriter.take]] after each call.
+pub struct PngWriter {
+    row_bytes: u64
+    /// The latest row, unfiltered, which the next is filtered against.
+    previous: Vec<u8>
+    /// Filtered rows waiting to fill a block.
+    waiting: Vec<u8>
+    /// Compressed bytes not yet framed as a chunk.
+    compressed: Vec<u8>
+    bits: u64
+    bit_count: u64
+    checksum: u32
+    ready: Vec<u8>
+}
+
+pub fn PngWriter.new(width: u32, height: u32) -> PngWriter {
+    let ready: Vec<u8> = []
+    ready.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let header: Vec<u8> = []
+    header.push_u32_be(width)
+    header.push_u32_be(height)
+    // 8 bits per channel, RGB, the only compression and filter methods, not interlaced.
+    header.push_bytes([8, 2, 0, 0, 0])
+    push_chunk(mut ready, b"IHDR", header.view_of())
+    let compressed: Vec<u8> = []
+    compressed.push_bytes([0x78, 0x01])
+    PngWriter {
+        row_bytes: width.to_u64() * 3
+        previous: Vec.filled(width.to_u64() * 3, 0)
+        waiting: []
+        compressed: move compressed
+        bits: 0
+        bit_count: 0
+        checksum: 1
+        ready: move ready
+    }
+}
+
+/// Adds whole rows of RGBA pixels, whose alpha is left out.
+pub fn PngWriter.push_rows(mut w: PngWriter, rgba: [u8]) {
+    let rgba_row = w.row_bytes / 3 * 4
+    let row: Vec<u8> = Vec.filled(w.row_bytes, 0)
+    let start: u64 = 0
+    while start + rgba_row <= rgba.len() {
+        {
+            let to = row.view_of_mut()
+            let from = rgba[start..start + rgba_row]
+            let i: u64 = 0
+            let j: u64 = 0
+            while i + 3 <= to.len() {
+                to[i] = from[j]
+                to[i + 1] = from[j + 1]
+                to[i + 2] = from[j + 2]
+                i += 3
+                j += 4
+            }
+        }
+        push_filtered(mut w.waiting, row.view_of(), w.previous.view_of())
+        std.mem.swap(mut w.previous, mut row)
+        if w.waiting.len() >= BLOCK_BYTES { compress_waiting(mut w) }
+        start += rgba_row
+    }
+    frame_compressed(mut w)
+}
+
+/// Ends the picture, once every row has been added.
+pub fn PngWriter.finish(mut w: PngWriter) {
+    compress_waiting(mut w)
+    // An empty last block with fixed codes.
+    put_bits(mut w, 3, 3)
+    put_bits(mut w, 0, 7)
+    if w.bit_count > 0 { put_bits(mut w, 0, 8 - w.bit_count) }
+    w.compressed.push_u32_be(w.checksum)
+    frame_compressed(mut w)
+    push_chunk(mut w.ready, b"IEND", b"")
+}
+
+/// The bytes ready to be written to the file since the last call.
+pub fn PngWriter.take(mut w: PngWriter) -> Vec<u8> { std.mem.replace<Vec<u8>>(mut w.ready, []) }
+
+priv fn push_chunk(mut out: Vec<u8>, kind: [u8], data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let start = out.len()
+    out.push_bytes(kind)
+    out.push_bytes(data)
+    let crc = std.hash.crc32(out.view_of()[start..out.len()])
+    out.push_u32_be(crc)
+}
+
+priv fn frame_compressed(mut w: PngWriter) {
+    if w.compressed.is_empty() { return }
+    push_chunk(mut w.ready, b"IDAT", w.compressed.view_of())
+    w.compressed.clear()
+}
+
+/// Appends `row` to `out` less the pixel to its left or the one above, whichever leaves less.
+@overflow(wrap)
+priv fn push_filtered(mut out: Vec<u8>, row: [u8], above: [u8]) {
+    let left_cost: u64 = 0
+    let above_cost: u64 = 0
+    for i in 0..row.len() {
+        let left = if i >= 3 { row[i - 3] } else { 0 }
+        left_cost += magnitude(row[i] - left)
+        above_cost += magnitude(row[i] - above[i])
+    }
+    let by_left = left_cost < above_cost
+    let start = out.len()
+    out.resize_u8(start + row.len() + 1, 0)
+    let to = out.view_of_mut()
+    to[start] = if by_left { 1 } else { 2 }
+    for i in 0..row.len() {
+        let predicted = if !by_left { above[i] } else if i >= 3 { row[i - 3] } else { 0 }
+        to[start + 1 + i] = row[i] - predicted
+    }
+}
+
+/// How far `difference` is from 0, taken as a signed byte.
+@inline
+priv fn magnitude(difference: u8) -> u64 {
+    if difference < 128 { difference.to_u64() } else { 256 - difference.to_u64() }
+}
+
+@inline
+priv fn put_bits(mut w: PngWriter, value: u64, count: u64) {
+    w.bits = w.bits | (value << w.bit_count)
+    w.bit_count += count
+    while w.bit_count >= 8 {
+        w.compressed.push((w.bits & 255).to_u8())
+        w.bits = w.bits >> 8
+        w.bit_count -= 8
+    }
+}
+
+/// The length symbol of a run, the bits that follow it, and how many there are.
+priv fn length_symbol(length: u64) -> (u64, u64, u64) {
+    let i: u64 = 28
+    while std.compress.deflate.LENGTH_BASE[i].to_u64() > length { i -= 1 }
+    let base = std.compress.deflate.LENGTH_BASE[i].to_u64()
+    (257 + i, length - base, std.compress.deflate.LENGTH_EXTRA[i].to_u64())
+}
+
+/// Compresses the waiting rows as one block. Nothing refers back past the block's start.
+priv fn compress_waiting(mut w: PngWriter) {
+    if w.waiting.is_empty() { return }
+    w.checksum = std.compress.deflate.adler32_from(w.checksum, w.waiting.view_of())
+
+    // Below 256 a byte as it is; from 256, a run of 3 to 258 bytes like the one before it.
+    let tokens: Vec<u16> = Vec.with_capacity(w.waiting.len())
+    let counts: Vec<u64> = Vec.filled(LENGTH_SYMBOLS, 0)
+    {
+        let bytes = w.waiting.view_of()
+        let at: u64 = 0
+        while at < bytes.len() {
+            let run: u64 = 0
+            if at > 0 {
+                let before = bytes[at - 1]
+                while run < 258 && at + run < bytes.len() && bytes[at + run] == before { run += 1 }
+            }
+            if run >= 3 {
+                tokens.push((256 + run).to_u16())
+                let (symbol, _, _) = length_symbol(run)
+                counts[symbol] += 1
+                at += run
+            } else {
+                tokens.push(bytes[at].to_u16())
+                counts[bytes[at].to_u64()] += 1
+                at += 1
+            }
+        }
+    }
+    counts[END_OF_BLOCK] = 1
+    w.waiting.clear()
+
+    let lengths = code_lengths(counts.view_of())
+    let codes = canonical_codes(lengths.view_of())
+    // Not the last block, with codes of its own: 286 length symbols, 1 distance symbol, and
+    // all 19 code length symbols.
+    put_bits(mut w, 4, 3)
+    put_bits(mut w, 29, 5)
+    put_bits(mut w, 0, 5)
+    put_bits(mut w, 15, 4)
+    // Each length from 0 to 15 is written plainly in 4 bits; the repeat symbols go unused.
+    for i in 0..19u64 {
+        put_bits(mut w, if std.compress.deflate.CL_ORDER[i] < 16 { 4 } else { 0 }, 3)
+    }
+    for length in lengths { put_bits(mut w, std.compress.deflate.reverse_bits(length.to_u32(), 4).to_u64(), 4) }
+    put_bits(mut w, std.compress.deflate.reverse_bits(1, 4).to_u64(), 4)
+
+    for token in tokens {
+        if token < 256 {
+            let symbol = token.to_u64()
+            put_bits(mut w, codes[symbol].to_u64(), lengths[symbol].to_u64())
+        } else {
+            let (symbol, extra, extra_bits) = length_symbol(token.to_u64() - 256)
+            put_bits(mut w, codes[symbol].to_u64(), lengths[symbol].to_u64())
+            // The run's length, then its distance: the only one there is, 1 byte back.
+            put_bits(mut w, extra, extra_bits)
+            put_bits(mut w, 0, 1)
+        }
+    }
+    put_bits(mut w, codes[END_OF_BLOCK].to_u64(), lengths[END_OF_BLOCK].to_u64())
+}
+
+/// Huffman code lengths of at most 15 bits for symbols seen `counts` times.
+priv fn code_lengths(counts: [u64]) -> Vec<u8> {
+    let weights: Vec<u64> = []
+    for count in counts { weights.push(count) }
+    loop {
+        let lengths = unlimited_code_lengths(weights.view_of())
+        let longest: u8 = 0
+        for length in lengths { if length > longest { longest = length } }
+        if longest <= 15 { return lengths }
+        // Evening the counts out shortens the longest codes.
+        for i in 0..weights.len() { weights[i] = (weights[i] + 1) / 2 }
+    }
+}
+
+@derive(Copy)
+priv struct CodeNode { weight: u64, parent: u64 }
+
+priv fn unlimited_code_lengths(weights: [u64]) -> Vec<u8> {
+    let order: Vec<u64> = []
+    for i in 0..weights.len() { if weights[i] > 0 { order.push(i) } }
+    let lengths: Vec<u8> = Vec.filled(weights.len(), 0)
+    if order.len() == 1 {
+        lengths[order[0]] = 1
+        return lengths
+    }
+    order.sort_by { a, b =>
+        if weights[a] != weights[b] { std.Ord.cmp(weights[a], weights[b]) } else { std.Ord.cmp(a, b) }
+    }
+    // Leaves come first, lightest first, then joined nodes, which are made in weight order too.
+    let nodes: Vec<CodeNode> = []
+    for symbol in order { nodes.push(CodeNode { weight: weights[symbol], parent: 0 }) }
+    let leaves = nodes.len()
+    let next_leaf: u64 = 0
+    let next_joined = leaves
+    for _ in 1..leaves {
+        let weight: u64 = 0
+        for _ in 0..2u64 {
+            let take_leaf = next_leaf < leaves
+                && (next_joined >= nodes.len() || nodes[next_leaf].weight <= nodes[next_joined].weight)
+            let taken = if take_leaf { next_leaf } else { next_joined }
+            if take_leaf { next_leaf += 1 } else { next_joined += 1 }
+            weight += nodes[taken].weight
+            nodes[taken].parent = nodes.len()
+        }
+        nodes.push(CodeNode { weight, parent: 0 })
+    }
+    let depths: Vec<u8> = Vec.filled(nodes.len(), 0)
+    let i = nodes.len() - 1
+    while i > 0 {
+        i -= 1
+        depths[i] = depths[nodes[i].parent] + 1
+        if i < leaves { lengths[order[i]] = depths[i] }
+    }
+    lengths
+}
+
+/// The code of each symbol, already in the bit order Deflate writes.
+priv fn canonical_codes(lengths: [u8]) -> Vec<u32> {
+    let count_of = [0u32; 17]
+    for length in lengths { if length > 0 { count_of[length.to_u64()] += 1 } }
+    let next = [0u32; 17]
+    let code: u32 = 0
+    for bits in 1..16u64 {
+        code = (code + count_of[bits - 1]) << 1
+        next[bits] = code
+    }
+    let codes: Vec<u32> = Vec.filled(lengths.len(), 0)
+    for i in 0..lengths.len() {
+        let length = lengths[i].to_u64()
+        if length == 0 { continue }
+        codes[i] = std.compress.deflate.reverse_bits(next[length], length)
+        next[length] += 1
+    }
+    codes
+}

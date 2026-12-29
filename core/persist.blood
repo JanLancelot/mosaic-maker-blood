@@ -1,0 +1,257 @@
+namespace mosaic_maker.core
+
+// Saving a Mosaic to its Mosaic File and opening it again, without needing its Source Library.
+//
+// A Mosaic File (`.mosaic`) is a zip holding `manifest.json` (see [[Manifest]]), the rendered
+// Mosaic as `mosaic.png`, and the Thumbnail of every Source Image used as
+// `thumbnails/<identity>.png`. The Rust Mosaic Maker reads and writes the same files.
+
+/// Bump whenever the layout or meaning of `manifest.json` changes, and keep opening the older
+/// versions from [[OLDEST_FORMAT_VERSION]]. Files of any other version are refused rather than
+/// misread.
+///
+/// Version 2 added Credits; a version 1 file opens with no Credits.
+priv const FORMAT_VERSION: u32 = 2
+priv const OLDEST_FORMAT_VERSION: u32 = 1
+
+priv const MANIFEST: str = "manifest.json"
+priv const RENDERED: str = "mosaic.png"
+
+/// Room for the largest Mosaics: a rendered picture alone can take hundreds of megabytes.
+priv const MOSAIC_FILE_LIMITS: zip.Options = zip.Options {
+    max_entries: 1_000_000
+    max_archive_bytes: 8_589_934_592
+    max_entry_bytes: 4_294_967_296
+    max_inflated_bytes: 8_589_934_592
+    max_inflate_bytes: 4_294_967_296
+}
+
+/// Everything about a Mosaic except its pictures.
+@derive(std.Json)
+priv struct Manifest {
+    format_version: u32
+    settings: ManifestSettings
+    /// Absent when the Target Image has no Credit, and in version 1 files.
+    @std.Json(omit_empty)
+    target_image_credit: Option<ManifestCredit>
+    grid: ManifestGrid
+    /// The Source Library's absolute path when the Mosaic was saved.
+    source_library: str
+    source_images: Vec<ManifestSourceImage>
+    /// Row-major: the index into `source_images` filling each Tile.
+    tiles: Vec<u64>
+}
+
+/// Read first, so a file of another version is refused before its `manifest.json` is misread.
+@derive(std.Json)
+priv struct ManifestVersion { format_version: u32 }
+
+@derive(std.Json)
+priv struct ManifestSettings {
+    /// The Target Image's absolute path.
+    target_image: str
+    tiles_across: u32
+    repeat_radius: u32
+    seed: u64
+}
+
+@derive(std.Json)
+priv struct ManifestGrid { columns: u32, rows: u32 }
+
+@derive(std.Json)
+priv struct ManifestSourceImage {
+    /// The Source Image's identity, as 64 hex digits.
+    id: str
+    /// For people reading `manifest.json`; opening takes the name from `last_known_path`.
+    file_name: str
+    /// Relative to `source_library`.
+    last_known_path: str
+    /// Absent when the Source Image has no Credit, and in version 1 files.
+    @std.Json(omit_empty)
+    credit: Option<ManifestCredit>
+}
+
+/// A [[Credit]]: each field is absent when unknown.
+@derive(std.Json)
+priv struct ManifestCredit {
+    @std.Json(omit_empty)
+    artist: Option<str>
+    @std.Json(omit_empty)
+    title: Option<str>
+    @std.Json(omit_empty)
+    date: Option<str>
+    @std.Json(omit_empty)
+    collection: Option<str>
+    @std.Json(omit_empty)
+    link: Option<str>
+}
+
+priv fn manifest_credit(credit: Option<Credit>) -> Option<ManifestCredit> {
+    let .Some(c) = credit else { return .None }
+    .Some(ManifestCredit {
+        artist: c.artist.clone()
+        title: c.title.clone()
+        date: c.date.clone()
+        collection: c.collection.clone()
+        link: c.link.clone()
+    })
+}
+
+/// The Credit of this entry, or `None` if it leaves every field unknown.
+priv fn credit_from_manifest(entry: Option<ManifestCredit>) -> Option<Credit> {
+    let .Some(c) = entry else { return .None }
+    known_credit(Credit {
+        artist: c.artist.clone()
+        title: c.title.clone()
+        date: c.date.clone()
+        collection: c.collection.clone()
+        link: c.link.clone()
+    })
+}
+
+/// Why a Mosaic File couldn't be opened.
+@derive(Eq, Show)
+pub enum OpenError { Unreadable(str), Corrupt(str), UnsupportedVersion(u32) }
+
+pub fn OpenError.message(e: OpenError) -> str {
+    match e {
+        .Unreadable(reason) => "the file couldn't be read ($reason)"
+        .Corrupt(reason) => "the file isn't a Mosaic, or it is damaged ($reason)"
+        .UnsupportedVersion(version) =>
+            "the file uses format version $version, which this version of Mosaic Maker can't open"
+    }
+}
+
+/// Why a Mosaic couldn't be saved.
+@derive(Eq, Show)
+pub struct SaveError { pub reason: str }
+
+priv fn thumbnail_entry(id: str) -> str { "thumbnails/$id.png" }
+
+/// Writes the Mosaic to the Mosaic File at `path`, replacing any file there. The file holds
+/// everything needed to open and inspect the Mosaic again, even once its Source Library is gone.
+/// An existing file is left as it was if saving fails.
+pub fn Mosaic.save(m: Mosaic, path: str) needs { std.sys.Fs, std.tasks.Tasks } fails { SaveError } {
+    let compact = std.json.encode(manifest_of(m))
+    let manifest = std.json.format_pretty(compact) ?? compact
+    let thumbnails = std.tasks.par_map_dynamic(m.source_images, 8, { source_image =>
+        image.png_encode(source_image.thumbnail) ?? []
+    })
+    let archive = zip.Archive.new()
+    try {
+        archive.put(MANIFEST, std.bytes.of_str(manifest), .Deflated)?
+        // PNGs are compressed already.
+        archive.put(RENDERED, rendered_png(m).view_of(), .Stored)?
+        for i in 0..thumbnails.len() {
+            archive.put(thumbnail_entry(m.source_images[i].id.hex()), thumbnails[i].view_of(), .Stored)?
+        }
+    } catch { e => fail SaveError { reason: "$e" } }
+    let contents = archive.to_bytes()
+    try { std.sys.Fs.write_atomic(path, contents.view_of())? } catch { e => fail SaveError { reason: why_unwritable(e.kind) } }
+}
+
+priv fn rendered_png(m: Mosaic) -> Vec<u8> needs { std.tasks.Tasks } {
+    let pictures = drawn_thumbnails(m, RENDERED_TILE_SIZE)
+    let png = PngWriter.new(m.tiles_across() * RENDERED_TILE_SIZE, m.rows * RENDERED_TILE_SIZE)
+    for row in 0..m.rows { png.push_rows(draw_row(m, pictures, RENDERED_TILE_SIZE, row).view_of()) }
+    png.finish()
+    png.take()
+}
+
+priv fn manifest_of(m: Mosaic) -> Manifest {
+    let source_images: Vec<ManifestSourceImage> = []
+    for s in m.source_images {
+        source_images.push(ManifestSourceImage {
+            id: s.id.hex()
+            file_name: s.file_name()
+            last_known_path: s.last_known_path.clone()
+            credit: manifest_credit(s.credit)
+        })
+    }
+    Manifest {
+        format_version: FORMAT_VERSION
+        settings: ManifestSettings {
+            target_image: m.target_image.clone()
+            tiles_across: m.settings.tiles_across
+            repeat_radius: m.settings.repeat_radius
+            seed: m.settings.seed
+        }
+        target_image_credit: manifest_credit(m.target_image_credit)
+        grid: ManifestGrid { columns: m.settings.tiles_across, rows: m.rows }
+        source_library: m.source_library.clone()
+        source_images: move source_images
+        tiles: m.tile_source_images.clone()
+    }
+}
+
+/// Opens the Mosaic File at `path`. Its Source Library isn't needed: whether each Original is
+/// still reachable is up to [[Mosaic.original]].
+pub fn open_mosaic(path: str) -> Mosaic needs { std.sys.Fs } fails { OpenError } {
+    let contents = try { std.sys.Fs.read(path)? } catch { e => fail .Unreadable(why_unreadable(e.kind)) }
+    let archive = try { zip.Archive.from_bytes_with(contents, MOSAIC_FILE_LIMITS)? } catch { e => fail .Corrupt("$e") }
+
+    let manifest_bytes = read_entry(archive, MANIFEST)?
+    let manifest_json = try { manifest_bytes.to_str()? } catch { _ => fail .Corrupt("$MANIFEST isn't valid UTF-8") }
+    let version = try { std.json.decode<ManifestVersion>(manifest_json)? } catch { e => fail .Corrupt("$e") }
+    if version.format_version < OLDEST_FORMAT_VERSION || version.format_version > FORMAT_VERSION {
+        fail .UnsupportedVersion(version.format_version)
+    }
+    let manifest = try { std.json.decode<Manifest>(manifest_json)? } catch { e => fail .Corrupt("$e") }
+
+    let columns = manifest.grid.columns
+    let rows = manifest.grid.rows
+    if columns != manifest.settings.tiles_across || columns == 0 || rows == 0 {
+        fail .Corrupt("the grid doesn't match Tiles Across")
+    }
+    if manifest.tiles.len() != columns.to_u64() * rows.to_u64() {
+        fail .Corrupt("${manifest.tiles.len()} Tiles listed for a $columns × $rows grid")
+    }
+    for index in manifest.tiles {
+        if index >= manifest.source_images.len() { fail .Corrupt("a Tile is filled by an unlisted Source Image") }
+    }
+
+    // The rendered picture follows from the Thumbnails, so it is drawn again when needed; the
+    // copy in the file only has to be whole and the right size.
+    let rendered = read_entry(archive, RENDERED)?
+    let caps = image.Caps { max_pixels: std.u64.MAX, max_chunks: std.u32.MAX.to_u64() }
+    let header = try { image.inspect(rendered, caps)? } catch { _ => fail .Corrupt("$RENDERED: it isn't a valid PNG") }
+    let tile_size = RENDERED_TILE_SIZE.to_u64()
+    if header.w.to_u64() != columns.to_u64() * tile_size || header.h.to_u64() != rows.to_u64() * tile_size {
+        fail .Corrupt("the rendered Mosaic doesn't fit the grid")
+    }
+
+    let source_images: Vec<SourceImage> = Vec.with_capacity(manifest.source_images.len())
+    for entry in manifest.source_images {
+        let .Some(id) = SourceImageId.from_hex(entry.id) else { fail .Corrupt("${entry.id} isn't a Source Image identity") }
+        let name = thumbnail_entry(id.hex())
+        let png = read_entry(archive, name)?
+        let thumbnail = try { image.decode(png, image.Caps.default())? } catch { _ => fail .Corrupt("$name: it isn't a valid PNG") }
+        if thumbnail.w != THUMBNAIL_SIZE || thumbnail.h != THUMBNAIL_SIZE {
+            fail .Corrupt("the Thumbnail of ${id.hex()} is the wrong size")
+        }
+        on_white(mut thumbnail)
+        source_images.push(SourceImage {
+            id
+            last_known_path: entry.last_known_path.clone()
+            thumbnail: move thumbnail
+            credit: credit_from_manifest(entry.credit)
+        })
+    }
+    Mosaic {
+        target_image: manifest.settings.target_image.clone()
+        target_image_credit: credit_from_manifest(manifest.target_image_credit)
+        source_library: manifest.source_library.clone()
+        settings: BuildSettings {
+            tiles_across: columns
+            repeat_radius: manifest.settings.repeat_radius
+            seed: manifest.settings.seed
+        }
+        rows
+        source_images: move source_images
+        tile_source_images: manifest.tiles.clone()
+    }
+}
+
+priv fn read_entry(archive: zip.Archive, name: str) -> Vec<u8> fails { OpenError } {
+    try { archive.bytes(name, MOSAIC_FILE_LIMITS)? } catch { e => fail .Corrupt("$name: $e") }
+}

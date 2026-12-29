@@ -1,0 +1,314 @@
+namespace mosaic_maker.core
+
+priv fn credits_file(f: Fixture, contents: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    add_file(f, "credits.csv", std.bytes.of_str(contents).view_of())?
+}
+
+priv fn title_at(m: Mosaic, column: u32) -> str {
+    let .Some(credit) = credit_at(m, column, 0) else { return "no Credit" }
+    credit.title ?? "no title"
+}
+
+priv fn target_title(m: Mosaic) -> str {
+    let .Some(credit) = m.target_image_credit else { return "no Credit" }
+    credit.title.clone() ?? "no title"
+}
+
+test "a Source Image takes the Credit of its row in the Credits File, which is no Source Image itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        credits_file(f, "path,artist,title,date,collection,link\nred.png,Katsushika Hokusai,Red Fuji,c. 1830,The Met,https://example.org/red\n")?
+        let built = build_red_and_blue(f)?
+        assert credit_at(built.mosaic, 0, 0) == .Some(Credit {
+            artist: .Some("Katsushika Hokusai")
+            title: .Some("Red Fuji")
+            date: .Some("c. 1830")
+            collection: .Some("The Met")
+            link: .Some("https://example.org/red")
+        })
+        assert credit_at(built.mosaic, 1, 0) is .None
+        assert built.report.warnings.is_empty() && built.report.stats.source_images == 2
+    }
+}
+
+test "a picture stored at several paths takes the Credit of its first credited path" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        credits_file(f, "path,title\nc/red.png,Third copy\nb/red.png,Second copy\n")?
+        for path in ["a/red.png", "b/red.png", "c/red.png"] { add_source_image(f, path, plain(8, 8, RED))? }
+        let target_image = set_target_image(f, plain(10, 10, RED))?
+        let mosaic = move build_across(f, target_image, 1)?.mosaic
+        assert mosaic.source_images[0].last_known_path == "a/red.png"
+        assert title_at(mosaic, 0) == "Second copy"
+    }
+}
+
+test "Credits never change which Source Image fills which Tile" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let without = striped_mosaic(f, 7)?
+        credits_file(f, "path,artist,title\nred.png,Someone,Red\ncolors/blue.png,Someone else,Blue\n")?
+        let credited = striped_mosaic(f, 7)?
+        assert title_at(without, 0) == "no Credit" && title_at(credited, 0) == "Red"
+        assert mapping(without) == mapping(credited)
+    }
+}
+
+priv fn web_link_of(link: str) -> Option<str> {
+    Credit { artist: .None, title: .None, date: .None, collection: .None, link: .Some(link.clone()) }.web_link()
+}
+
+test "only http and https links are offered as web links" {
+    for link in ["https://example.org/a?b=c", "http://example.org", "HTTPS://EXAMPLE.ORG/x"] {
+        assert web_link_of(link) == .Some(link.clone())
+    }
+    for link in ["file:///etc/passwd", "javascript:alert(1)", "example.org/artwork", "/artworks/1", "https://", "http//example.org", "mailto:someone@example.org"] {
+        assert web_link_of(link) is .None
+    }
+}
+
+test "a Credit shows its title, or in place of a missing one its link as written" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        credits_file(f, "path,artist,title,link\nred.png,Someone,Red Fuji,https://example.org/red\nblue.png,Someone else,,pages/blue.html\n")?
+        add_target_image_credits_file(f, "path,artist\ntarget.png,Katsushika Hokusai\n")?
+        let mosaic = move build_red_and_blue(f)?.mosaic
+        let .Some(red) = credit_at(mosaic, 0, 0) else { assert false; return }
+        let .Some(blue) = credit_at(mosaic, 1, 0) else { assert false; return }
+        let .Some(target) = mosaic.target_image_credit else { assert false; return }
+        assert red.shown_title() == .Some("Red Fuji")
+        assert blue.shown_title() == .Some("pages/blue.html")
+        assert target.shown_title() is .None
+    }
+}
+
+test "a row with every field blank gives no Credit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        credits_file(f, "path,artist,title,date,collection,link\nred.png, ,,  ,,\n")?
+        assert title_at(build_red_and_blue(f)?.mosaic, 0) == "no Credit"
+    }
+}
+
+test "columns come in any order, only path is needed, and unknown columns are ignored" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        credits_file(f, "my notes,artist,path\nkeep this,  Hiroshige  ,  red.png  \n")?
+        let .Some(credit) = credit_at(build_red_and_blue(f)?.mosaic, 0, 0) else { assert false; return }
+        assert credit == Credit { artist: .Some("Hiroshige"), title: .None, date: .None, collection: .None, link: .None }
+    }
+}
+
+test "paths into subfolders are written with slashes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        credits_file(f, "path,title\nprints/red.png,Red Fuji\n")?
+        add_source_image(f, "prints/red.png", plain(8, 8, RED))?
+        let target_image = set_target_image(f, plain(10, 10, RED))?
+        assert title_at(build_across(f, target_image, 1)?.mosaic, 0) == "Red Fuji"
+    }
+}
+
+test "a Credits File saved with a byte order mark reads its first column" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        credits_file(f, "\u{feff}path,title\nred.png,Red Fuji\n")?
+        assert title_at(build_red_and_blue(f)?.mosaic, 0) == "Red Fuji"
+    }
+}
+
+test "a Credits File with no path column is reported and the build goes on without Credits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        credits_file(f, "file,title\nred.png,Red Fuji\n")?
+        let built = build_red_and_blue(f)?
+        assert built.report.warnings == [BuildWarning.UnreadableCreditsFile { credits_file: .SourceLibrary, reason: .NoPathColumn }]
+        assert title_at(built.mosaic, 0) == "no Credit"
+    }
+}
+
+test "an unparseable Credits File is reported with its reason and none of its Credits are used" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        // A good row, then one that isn't UTF-8, as a file saved in another encoding might be.
+        add_file(f, "credits.csv", b"path,title\nred.png,Red Fuji\nblue.png,Blue \xff\xfe\n")?
+        let built = build_red_and_blue(f)?
+        let said = messages(built.report)
+        assert said.len() == 1
+        assert said[0].starts_with("ignored the Source Library's Credits File: it isn't valid CSV (") && said[0].contains("UTF-8")
+        assert title_at(built.mosaic, 0) == "no Credit" && title_at(built.mosaic, 1) == "no Credit"
+    }
+}
+
+test "rows naming no file in the Source Library are listed in one warning" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        credits_file(f, "path,title\nRed.png,Wrong case\nred.png,Red Fuji\nprints/blue.png,Moved since\nblue.png,\n")?
+        let built = build_red_and_blue(f)?
+        assert messages(built.report) == ["the Source Library's Credits File names files that aren't in the Source Library: Red.png, prints/blue.png"]
+        assert title_at(built.mosaic, 0) == "Red Fuji"
+    }
+}
+
+test "a path listed more than once is warned about once and its first row is used" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        credits_file(f, "path,title\nblue.png,\nred.png,Red Fuji\nred.png,Second row\nblue.png,Blue Wave\nred.png,Third row\n")?
+        let built = build_red_and_blue(f)?
+        assert built.report.warnings == [
+            BuildWarning.DuplicateCreditsPath { credits_file: .SourceLibrary, path: "red.png" }
+            BuildWarning.DuplicateCreditsPath { credits_file: .SourceLibrary, path: "blue.png" }
+        ]
+        assert title_at(built.mosaic, 0) == "Red Fuji" && title_at(built.mosaic, 1) == "no Credit"
+    }
+}
+
+test "the report tells Credits File problems apart from skipped files" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        add_file(f, "notes.txt", b"not a picture")?
+        credits_file(f, "path,title\nred.png,Red Fuji\nred.png,Again\ngone.png,Gone\n")?
+        let report = move build_red_and_blue(f)?.report
+        assert report.credits_file_problems() == [
+            "the Source Library's Credits File lists red.png more than once; its first row is used"
+            "the Source Library's Credits File names files that aren't in the Source Library: gone.png"
+        ]
+        assert report.skipped_files() == ["skipped notes.txt: not an image"]
+    }
+}
+
+test "the Target Image takes the Credit of its row in the Credits File beside it, whose other rows don't matter" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        add_target_image_credits_file(f, "path,artist,title,date,collection,link\nother.png,Someone else,Another Target Image,,,\ntarget.png,Katsushika Hokusai,The Great Wave,c. 1831,The Met,https://example.org/wave\nother.png,,Again,,,\n")?
+        let built = build_red_and_blue(f)?
+        assert built.mosaic.target_image_credit == .Some(Credit {
+            artist: .Some("Katsushika Hokusai")
+            title: .Some("The Great Wave")
+            date: .Some("c. 1831")
+            collection: .Some("The Met")
+            link: .Some("https://example.org/wave")
+        })
+        assert built.report.warnings.is_empty() && title_at(built.mosaic, 0) == "no Credit"
+    }
+}
+
+test "the Target Image listed twice in the Credits File beside it is warned about and its first row is used" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        add_target_image_credits_file(f, "path,title\ntarget.png,The Great Wave\nother.png,Another\nother.png,Again\ntarget.png,Second row\n")?
+        let built = build_red_and_blue(f)?
+        assert built.report.warnings == [BuildWarning.DuplicateCreditsPath { credits_file: .TargetImage, path: "target.png" }]
+        assert target_title(built.mosaic) == "The Great Wave"
+    }
+}
+
+test "an unusable Credits File beside the Target Image is reported and gives it no Credit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        add_target_image_credits_file(f, "file,title\ntarget.png,The Great Wave\n")?
+        let built = build_red_and_blue(f)?
+        assert built.report.warnings == [BuildWarning.UnreadableCreditsFile { credits_file: .TargetImage, reason: .NoPathColumn }]
+        assert target_title(built.mosaic) == "no Credit"
+    }
+}
+
+test "with no Credits File there are no Credits and no warnings" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let built = build_red_and_blue(f)?
+        assert target_title(built.mosaic) == "no Credit" && built.report.warnings.is_empty()
+    }
+}
+
+/// Like `build_red_and_blue`, with the Target Image saved at `name` in the Source Library.
+priv fn build_from_library_target(f: Fixture, name: str) -> Built needs { std.sys.Fs, std.tasks.Tasks } fails { BuildError, std.sys.IoError, image.Error } {
+    let _ = build_red_and_blue(f)?
+    add_source_image(f, name, red_then_blue(20, 10))?
+    build_across(f, std.path.join(library_of(f), name), 2)?
+}
+
+test "a Target Image at the Source Library's root shares its Credits File, read once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        credits_file(f, "path,title\nred.png,Red Fuji\ntarget.png,The Great Wave\nred.png,Second row\n")?
+        let built = build_from_library_target(f, "target.png")?
+        assert target_title(built.mosaic) == "The Great Wave" && title_at(built.mosaic, 0) == "Red Fuji"
+        assert built.report.warnings == [BuildWarning.DuplicateCreditsPath { credits_file: .SourceLibrary, path: "red.png" }]
+    }
+}
+
+test "the Target Image's row of a shared Credits File names no missing Source Image" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        // Hidden, the Target Image isn't part of the Source Library it sits in.
+        credits_file(f, "path,title\n.target.png,The Great Wave\ngone.png,Gone\n")?
+        let built = build_from_library_target(f, ".target.png")?
+        assert target_title(built.mosaic) == "The Great Wave"
+        assert built.report.warnings == [BuildWarning.UnknownCreditsPaths { paths: ["gone.png"] }]
+    }
+}
+
+test "the Credits File beside a Target Image in a subfolder of the Source Library is read for it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        credits_file(f, "path,title\nred.png,Red Fuji\n")?
+        add_file(f, "prints/credits.csv", b"path,title\ntarget.png,The Great Wave\n")?
+        let built = build_from_library_target(f, "prints/target.png")?
+        assert built.report.warnings.is_empty()
+        assert target_title(built.mosaic) == "The Great Wave" && title_at(built.mosaic, 0) == "Red Fuji"
+    }
+}
+
+test "a Credits File in another subfolder is ignored with a warning rather than skipped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        add_file(f, "prints/credits.csv", b"path,title\nred.png,Red Fuji\n")?
+        let built = build_red_and_blue(f)?
+        assert built.report.warnings == [BuildWarning.IgnoredCreditsFile { path: "prints/credits.csv" }]
+        assert built.report.skipped_files().is_empty() && built.report.credits_file_problems().len() == 1
+        assert title_at(built.mosaic, 0) == "no Credit"
+    }
+}

@@ -1,0 +1,84 @@
+/// Close up, the rendered Mosaic looks soft, so visible Tiles are drawn again from their
+/// Thumbnails. The graphics host holds at most 256 pictures, far fewer than the Tiles in view, so
+/// Thumbnails are put together into pages of many Tiles each, drawn as they come into view.
+namespace mosaic_maker.app
+
+/// Tiles drawn larger than this, in physical pixels, are drawn from their Thumbnails.
+priv const DETAILED_TILE_PIXELS: f32 = 48.0
+
+/// The side of a whole page's picture, in pixels.
+priv const PAGE_PIXELS: u32 = 1024
+
+/// A square block of Tiles drawn `tile_pixels` pixels square each, at `column`, `row` counted in
+/// pages.
+@derive(Copy, Eq, Show)
+pub struct DetailPage { pub tile_pixels: u32, pub column: u32, pub row: u32 }
+
+/// The pages that show the Tiles in view on `screen`, drawn at `scale` physical pixels a point.
+/// None while Tiles are small enough for the rendered Mosaic to look sharp.
+pub fn pages_in_view(viewport: mosaic_maker.core.Viewport, screen: mosaic_maker.core.ScreenRect, scale: f32) -> Vec<DetailPage> {
+    let pages: Vec<DetailPage> = []
+    let physical = viewport.side() * scale
+    let visible = viewport.visible_tiles(screen)
+    if physical <= DETAILED_TILE_PIXELS || visible.count() == 0 { return pages }
+    let tile_pixels = if physical <= 64.0 { 64u32 } else { mosaic_maker.core.THUMBNAIL_SIZE }
+    let across = PAGE_PIXELS / tile_pixels
+    for row in visible.first_row / across..(visible.end_row - 1) / across + 1 {
+        for column in visible.first_column / across..(visible.end_column - 1) / across + 1 {
+            pages.push(DetailPage { tile_pixels, column, row })
+        }
+    }
+    pages
+}
+
+/// The Tiles `page` shows on a Mosaic of `tiles_across` × `rows` Tiles.
+pub fn DetailPage.tiles(page: DetailPage, tiles_across: u32, rows: u32) -> mosaic_maker.core.TileRange {
+    let across = PAGE_PIXELS / page.tile_pixels
+    mosaic_maker.core.TileRange {
+        first_column: page.column * across
+        end_column: std.num.min<u32>((page.column + 1) * across, tiles_across)
+        first_row: page.row * across
+        end_row: std.num.min<u32>((page.row + 1) * across, rows)
+    }
+}
+
+/// The picture of `page`, put together from Thumbnails.
+pub fn DetailPage.picture(page: DetailPage, mosaic: mosaic_maker.core.Mosaic) -> image.Image {
+    let range = page.tiles(mosaic.tiles_across(), mosaic.rows)
+    let side = page.tile_pixels.to_u64()
+    let w = (range.end_column - range.first_column).to_u64() * side
+    let h = (range.end_row - range.first_row).to_u64() * side
+    let pixels = Vec.filled<u8>(w * h * 4, 255)
+    let step = mosaic_maker.core.THUMBNAIL_SIZE.to_u64() / side
+    for row in range.first_row..range.end_row {
+        for column in range.first_column..range.end_column {
+            let .Some(source_image) = mosaic.source_image_at(mosaic_maker.core.Tile { column, row }) else { continue }
+            let left = (column - range.first_column).to_u64() * side
+            let top = (row - range.first_row).to_u64() * side
+            for y in 0..side {
+                let to = ((top + y) * w + left) * 4
+                draw_row(source_image.thumbnail, y, step, mut pixels.view_of_mut(), to, side)
+            }
+        }
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move pixels }
+}
+
+/// Writes row `y` of `thumbnail`, shrunk `step` times (1 or 2) by averaging, `side` pixels wide,
+/// into `out` from byte `to`.
+priv fn draw_row(thumbnail: image.Image, y: u64, step: u64, mut out: [u8], to: u64, side: u64) {
+    let stride = thumbnail.w.to_u64() * 4
+    let from = y * step * stride
+    if step == 1 {
+        for i in 0..side * 4 { out[to + i] = thumbnail.pixels[from + i] }
+        return
+    }
+    for x in 0..side {
+        for channel in 0..3u64 {
+            let at = from + x * 8 + channel
+            let sum = thumbnail.pixels[at].to_u32() + thumbnail.pixels[at + 4].to_u32()
+                + thumbnail.pixels[at + stride].to_u32() + thumbnail.pixels[at + stride + 4].to_u32()
+            out[to + x * 4 + channel] = ((sum + 2) / 4).to_u8()
+        }
+    }
+}

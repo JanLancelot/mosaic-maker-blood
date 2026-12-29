@@ -1,0 +1,329 @@
+/// The Mosaic on the canvas, and how it is being looked at. Positions are in points from the
+/// canvas's top left corner.
+namespace mosaic_maker.app
+
+/// How much one point of scrolling zooms the canvas.
+priv const SCROLL_ZOOM_SPEED: f32 = 0.005
+
+/// How far the pointer may move while pressed and still click, in points.
+priv const CLICK_SLOP: f32 = 4.0
+
+/// How far a Tile the inspector would have covered is kept from the canvas's edge, in points.
+priv const REVEAL_MARGIN: f32 = 12.0
+
+/// The percentages zooming in and out by a step stops at.
+priv const ZOOM_STOPS: [f32; 19] = [1.0, 2.0, 3.0, 5.0, 7.0, 10.0, 15.0, 20.0, 30.0, 50.0, 70.0, 100.0, 150.0, 200.0, 300.0, 500.0, 700.0, 1000.0, 1600.0]
+
+/// A way to zoom other than by scrolling.
+@derive(Copy, Eq, Show)
+pub enum Zoom {
+    /// The whole Mosaic, as large as fits, for as long as the user leaves it so.
+    Fit
+    /// 100%: every pixel of a Thumbnail on a pixel of the screen.
+    FullSize
+    In
+    Out
+}
+
+/// What the pointer did on the canvas.
+@derive(Copy, Eq, Show)
+pub enum Pointer {
+    Pressed { x: f32, y: f32 }
+    /// Pressed again at once, as in a double click. It can drag, but the click was already taken.
+    PressedAgain { x: f32, y: f32 }
+    Moved { x: f32, y: f32 }
+    Released { x: f32, y: f32 }
+    Scrolled { x: f32, y: f32, down: f32 }
+    /// The pointer left the canvas, or its press was taken away.
+    Left
+}
+
+/// What the keyboard did while the canvas had its focus.
+@derive(Copy, Eq, Show)
+pub enum Keys {
+    Focused
+    Blurred
+    /// Moves the cursor by this many Tiles.
+    Step { columns: i32, rows: i32 }
+    /// Pins the Tile the cursor is on.
+    Pin
+}
+
+/// The pinned Source Image's Original, as the inspector shows it.
+@derive(Copy, Eq, Show)
+pub enum Original {
+    /// Being read; the Thumbnail stands in meanwhile.
+    Loading
+    /// Shown, in a picture this many pixels across and down.
+    Shown { w: u32, h: u32 }
+    /// Its file was moved, renamed, edited or deleted; the Thumbnail stands in.
+    Unreachable
+}
+
+/// The Source Image the inspector is pinned to.
+pub struct Pinned {
+    /// Which of the Mosaic's Source Images it is.
+    pub source_image: u64
+    /// Every Tile it fills, all highlighted.
+    pub tiles: Vec<mosaic_maker.core.Tile>
+    pub original: Original
+    pub reveal_error: Option<str>
+    /// Tells this pin's Original from that of an earlier pin still being read.
+    pub serial: u64
+}
+
+@derive(Copy)
+priv struct Press {
+    x: f32
+    y: f32
+    dragging: bool
+    /// Whether letting go without dragging clicks.
+    clicks: bool
+    /// The view as it was when pressed, which dragging moves.
+    from: mosaic_maker.core.Viewport
+}
+
+pub struct Canvas {
+    pub viewport: mosaic_maker.core.Viewport
+    /// Whether the whole Mosaic is kept in view when the canvas changes size, until the user pans
+    /// or zooms.
+    pub is_fitted: bool
+    /// What to go back to when the inspector closes: the view it moved, unless the user has panned
+    /// or zoomed since.
+    priv before_inspector: Option<mosaic_maker.core.Viewport>
+    pub pinned: Option<Pinned>
+    /// The Tile the arrow keys go on from: the last one they reached or that was pinned.
+    pub cursor: Option<mosaic_maker.core.Tile>
+    /// Whether the keyboard is in use rather than the pointer, so that the cursor shows.
+    priv by_keys: bool
+    /// The Tile under the pointer, or the cursor's while that shows.
+    pub hovered: Option<mosaic_maker.core.Tile>
+    /// Where the pointer is, while it is on the canvas.
+    pub pointer: Option<mosaic_maker.core.ScreenPoint>
+    priv press: Option<Press>
+}
+
+/// The canvas with all of a `tiles_across` × `rows` Mosaic in view on `screen`.
+pub fn Canvas.fitting(tiles_across: u32, rows: u32, screen: mosaic_maker.core.ScreenRect) -> Canvas {
+    Canvas {
+        viewport: mosaic_maker.core.Viewport.fitting(tiles_across, rows, screen)
+        is_fitted: true
+        before_inspector: .None
+        pinned: .None
+        cursor: .None
+        by_keys: false
+        hovered: .None
+        pointer: .None
+        press: .None
+    }
+}
+
+/// Whether the pointer is dragging the Mosaic.
+pub fn Canvas.is_dragging(c: Canvas) -> bool {
+    let .Some(press) = c.press else { return false }
+    press.dragging
+}
+
+/// Pans, zooms and hovers as the pointer asks, on a canvas filling `screen`. A click gives where
+/// it was.
+pub fn Canvas.take(mut c: Canvas, input: Pointer, screen: mosaic_maker.core.ScreenRect) -> Option<mosaic_maker.core.ScreenPoint> {
+    let clicked: Option<mosaic_maker.core.ScreenPoint> = .None
+    if !(input is .Released { .. } | .Left) { c.by_keys = false }
+    match input {
+        .Pressed { x, y } => c.press_at(x, y, true)
+        .PressedAgain { x, y } => c.press_at(x, y, false)
+        .Moved { x, y } => {
+            if c.press is .Some(press) {
+                let dx = x - press.x
+                let dy = y - press.y
+                if press.dragging || dx * dx + dy * dy > CLICK_SLOP * CLICK_SLOP {
+                    // Moved from where it was pressed, so that a Mosaic stopped at its limit comes
+                    // back with the same spot under the pointer.
+                    let to = press.from
+                    to.pan(dx, dy)
+                    c.look(to, screen)
+                    c.press = .Some(Press { dragging: true, ..press })
+                }
+            }
+            c.pointer = .Some(mosaic_maker.core.ScreenPoint { x, y })
+        }
+        .Released { x, y } => {
+            if c.press is .Some(press) && press.clicks && !press.dragging { clicked = .Some(mosaic_maker.core.ScreenPoint { x, y }) }
+            c.press = .None
+        }
+        .Scrolled { x, y, down } => {
+            let to = c.viewport
+            to.zoom_about(mosaic_maker.core.ScreenPoint { x, y }, std.f32.exp(0.0 - down * SCROLL_ZOOM_SPEED))
+            c.look(to, screen)
+            // A drag under way goes on from here.
+            if c.press is .Some(press) { c.press = .Some(Press { x, y, from: c.viewport, ..press }) }
+            c.pointer = .Some(mosaic_maker.core.ScreenPoint { x, y })
+        }
+        .Left => {
+            c.press = .None
+            c.pointer = .None
+        }
+    }
+    c.hovered = c.pointed_at()
+    clicked
+}
+
+priv fn Canvas.pointed_at(c: Canvas) -> Option<mosaic_maker.core.Tile> {
+    if c.by_keys { return c.cursor }
+    if c.pointer is .Some(p) { c.viewport.tile_at(p) } else { .None }
+}
+
+/// The Tile the arrow keys are on, while they are in use.
+pub fn Canvas.cursor_shown(c: Canvas) -> Option<mosaic_maker.core.Tile> { if c.by_keys { c.cursor } else { .None } }
+
+/// Moves the cursor as the keyboard asks, on a canvas filling `screen`, keeping it in sight. Gives
+/// the Tile to pin, if one is.
+pub fn Canvas.take_keys(mut c: Canvas, keys: Keys, screen: mosaic_maker.core.ScreenRect) -> Option<mosaic_maker.core.Tile> {
+    // A press focuses the canvas too, but then it is the pointer that is in use.
+    if keys is .Focused && c.press.is_some() { return .None }
+    if keys is .Blurred {
+        c.by_keys = false
+        c.hovered = c.pointed_at()
+        return .None
+    }
+    let from = c.cursor_start(screen)
+    let tile = if keys is .Step { columns, rows } { c.viewport.tile_from(from, columns, rows) } else { from }
+    c.by_keys = true
+    c.cursor = .Some(tile)
+    c.hovered = c.cursor
+    c.pointer = .None
+    c.press = .None
+    if !c.is_fitted {
+        let to = c.viewport
+        to.reveal(tile, screen, REVEAL_MARGIN)
+        c.look(to, screen)
+    }
+    if keys is .Pin { .Some(tile) } else { .None }
+}
+
+/// Moves `view` just far enough to show the Tile the arrow keys are on in `screen`, while they are
+/// in use.
+priv fn Canvas.keep_cursor_in(c: Canvas, mut view: mosaic_maker.core.Viewport, screen: mosaic_maker.core.ScreenRect) {
+    if c.cursor_shown() is .Some(tile) { view.reveal(tile, screen, REVEAL_MARGIN) }
+}
+
+/// Where the arrow keys go on from: the cursor, or the middle of the view if that is out of sight.
+priv fn Canvas.cursor_start(c: Canvas, screen: mosaic_maker.core.ScreenRect) -> mosaic_maker.core.Tile {
+    if c.cursor is .Some(tile) {
+        let r = c.viewport.tile_rect(tile)
+        if r.max.x > screen.min.x && r.min.x < screen.max.x && r.max.y > screen.min.y && r.min.y < screen.max.y { return tile }
+    }
+    c.viewport.tile_at(mosaic_maker.core.middle_of(screen)) ?? mosaic_maker.core.Tile { column: 0, row: 0 }
+}
+
+priv fn Canvas.press_at(mut c: Canvas, x: f32, y: f32, clicks: bool) {
+    c.press = .Some(Press { x, y, dragging: false, clicks, from: c.viewport })
+    c.pointer = .Some(mosaic_maker.core.ScreenPoint { x, y })
+}
+
+/// Shows `to`, which the user asked for, as nearly as keeps the Mosaic in sight on `screen`.
+priv fn Canvas.look(mut c: Canvas, to: mosaic_maker.core.Viewport, screen: mosaic_maker.core.ScreenRect) {
+    let kept = to
+    kept.keep_in(screen)
+    if kept == c.viewport { return }
+    c.viewport = kept
+    c.is_fitted = false
+    c.before_inspector = .None
+}
+
+/// Moves the view under a pointer that stayed where it was. What is now under it wasn't pointed
+/// at, so nothing is hovered until it moves again, unless the arrow keys are on a Tile.
+priv fn Canvas.shift(mut c: Canvas, to: mosaic_maker.core.Viewport) {
+    if to == c.viewport { return }
+    c.viewport = to
+    c.press = .None
+    c.pointer = .None
+    c.hovered = c.pointed_at()
+}
+
+/// Zooms as asked about the middle of `screen`, with `scale` physical pixels to a point.
+pub fn Canvas.zoom(mut c: Canvas, zoom: Zoom, scale: f32, screen: mosaic_maker.core.ScreenRect) {
+    if zoom is .Fit {
+        c.shift(c.viewport.refitted(screen))
+        c.is_fitted = true
+        c.before_inspector = .None
+        return
+    }
+    let stop: Option<f32> = if zoom is .FullSize { .Some(100.0) } else { c.next_stop(zoom, scale) }
+    let .Some(percent) = stop else { return }
+    let to = c.viewport
+    to.zoom_about(mosaic_maker.core.middle_of(screen), percent / c.zoom_percent(scale))
+    to.keep_in(screen)
+    c.keep_cursor_in(mut to, screen)
+    if to == c.viewport { return }
+    c.shift(to)
+    c.is_fitted = false
+    c.before_inspector = .None
+}
+
+/// How large the Mosaic is shown, where 100 is [[Zoom.FullSize]].
+pub fn Canvas.zoom_percent(c: Canvas, scale: f32) -> f32 {
+    c.viewport.side() * scale / mosaic_maker.core.THUMBNAIL_SIZE.to_f32() * 100.0
+}
+
+/// Whether `zoom`, in or out, would change anything.
+pub fn Canvas.can_zoom(c: Canvas, zoom: Zoom, scale: f32) -> bool {
+    let side = c.viewport.side()
+    let at_limit = if zoom is .Out { side <= mosaic_maker.core.MIN_TILE_SIDE } else { side >= mosaic_maker.core.MAX_TILE_SIDE }
+    !at_limit && c.next_stop(zoom, scale).is_some()
+}
+
+/// The next of [[ZOOM_STOPS]] in the direction of `zoom`, passing over one all but reached.
+priv fn Canvas.next_stop(c: Canvas, zoom: Zoom, scale: f32) -> Option<f32> {
+    let percent = c.zoom_percent(scale)
+    let below: Option<f32> = .None
+    for stop in ZOOM_STOPS {
+        if stop < percent * 0.99 { below = .Some(stop) }
+        if zoom is .In && stop > percent * 1.01 { return .Some(stop) }
+    }
+    if zoom is .Out { below } else { .None }
+}
+
+/// Follows the canvas from filling `from` to filling `to`, as when the window is resized: a fitted
+/// Mosaic stays fitted, and any other view keeps its middle.
+pub fn Canvas.resize(mut c: Canvas, from: mosaic_maker.core.ScreenRect, to: mosaic_maker.core.ScreenRect) {
+    if from == to { return }
+    c.before_inspector = .None
+    if c.is_fitted {
+        c.shift(c.viewport.refitted(to))
+        return
+    }
+    let before = mosaic_maker.core.middle_of(from)
+    let after = mosaic_maker.core.middle_of(to)
+    let moved = c.viewport
+    moved.pan(after.x - before.x, after.y - before.y)
+    moved.keep_in(to)
+    c.keep_cursor_in(mut moved, to)
+    c.shift(moved)
+}
+
+/// Makes room for the inspector, which leaves the canvas `screen`: a fitted Mosaic is fitted
+/// again, and any other view moves only as far as keeps `tile`, just clicked, in sight.
+pub fn Canvas.make_room(mut c: Canvas, tile: mosaic_maker.core.Tile, screen: mosaic_maker.core.ScreenRect) {
+    if c.is_fitted {
+        c.shift(c.viewport.refitted(screen))
+        return
+    }
+    let before = c.viewport
+    let moved = before
+    moved.keep_in(screen)
+    moved.reveal(tile, screen, REVEAL_MARGIN)
+    if moved == before { return }
+    c.shift(moved)
+    c.before_inspector = .Some(before)
+}
+
+/// Takes back the room the inspector had, giving the canvas `screen`, and undoes what
+/// [[Canvas.make_room]] did unless the user has panned or zoomed since.
+pub fn Canvas.take_back_room(mut c: Canvas, screen: mosaic_maker.core.ScreenRect) {
+    let to = if c.is_fitted { c.viewport.refitted(screen) } else { c.before_inspector ?? c.viewport }
+    to.keep_in(screen)
+    if !c.is_fitted { c.keep_cursor_in(mut to, screen) }
+    c.shift(to)
+    c.before_inspector = .None
+}

@@ -1,0 +1,135 @@
+namespace mosaic_maker.core
+
+// Fixtures shared by the test files: tiny synthetic pictures in a temporary folder.
+
+priv const RED: (u8, u8, u8) = (255, 0, 0)
+priv const GREEN: (u8, u8, u8) = (0, 255, 0)
+priv const BLUE: (u8, u8, u8) = (0, 0, 255)
+
+/// A temporary folder holding a Source Library at `library`, an analysis cache at `cache` and
+/// usually a Target Image at `target.png`.
+priv struct Fixture { folder: str }
+
+priv fn fixture_in(t: std.r#test.TempDir) -> Fixture needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = t.path()
+    std.sys.Fs.make_dir_all(std.path.join(folder, "library"))?
+    Fixture { folder }
+}
+
+priv fn path_in(f: Fixture, name: str) -> str { std.path.join(f.folder, name) }
+priv fn library_of(f: Fixture) -> str { path_in(f, "library") }
+priv fn cache_of(f: Fixture) -> AnalysisCache { AnalysisCache.in_folder(path_in(f, "cache")) }
+
+priv fn add_file(f: Fixture, relative_path: str, contents: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(library_of(f), relative_path)
+    std.sys.Fs.make_dir_all(folder_of(path))?
+    std.sys.Fs.write(path, contents.to_vec())?
+}
+
+/// Saves `picture` at `relative_path` in the Source Library, creating folders as needed.
+priv fn add_source_image(f: Fixture, relative_path: str, picture: image.Image) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    add_file(f, relative_path, image.png_encode(picture)?.view_of())?
+}
+
+priv fn set_target_image(f: Fixture, picture: image.Image) -> str needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let path = path_in(f, "target.png")
+    std.sys.Fs.write(path, image.png_encode(picture)?)?
+    path
+}
+
+/// Writes `contents` as the Credits File beside the Target Image, outside the Source Library.
+priv fn add_target_image_credits_file(f: Fixture, contents: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path_in(f, "credits.csv"), std.bytes.of_str(contents))?
+}
+
+priv fn plain(w: u32, h: u32, color: (u8, u8, u8)) -> image.Image { solid(w, h, color.0, color.1, color.2) }
+priv fn gray(level: u8) -> (u8, u8, u8) { (level, level, level) }
+
+/// A `w` × `h` picture whose pixel at (x, y) is `color(x, y)`.
+priv fn painted(w: u32, h: u32, color: (u32, u32) -> (u8, u8, u8)) -> image.Image {
+    let pixels: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            let c = color(x, y)
+            pixels.push_bytes([c.0, c.1, c.2, 255])
+        }
+    }
+    image.Image { w, h, pixels: move pixels }
+}
+
+priv fn pixel(picture: image.Image, x: u32, y: u32) -> (u8, u8, u8) {
+    let at = (y.to_u64() * picture.w.to_u64() + x.to_u64()) * 4
+    assert picture.pixels[at + 3] == 255
+    (picture.pixels[at], picture.pixels[at + 1], picture.pixels[at + 2])
+}
+
+priv fn tile_at(column: u32, row: u32) -> Tile { Tile { column, row } }
+
+priv fn build_quietly(f: Fixture, target_image: str, settings: BuildSettings) -> Built needs { std.sys.Fs, std.tasks.Tasks } fails { BuildError } {
+    build(target_image, library_of(f), settings, cache_of(f), { _ => true })?
+}
+
+priv fn build_across(f: Fixture, target_image: str, tiles_across: u32) -> Built needs { std.sys.Fs, std.tasks.Tasks } fails { BuildError } {
+    build_quietly(f, target_image, BuildSettings { tiles_across, repeat_radius: DEFAULT_REPEAT_RADIUS, seed: 0 })?
+}
+
+priv fn export_quietly(m: Mosaic, path: str, tile_size: u32) -> ExportReport needs { std.sys.Fs, std.tasks.Tasks } fails { ExportError } {
+    m.export_png(path, tile_size, { _ => true })?
+}
+
+/// The color of the striped Mosaic's Tile at `column`, `row`.
+priv fn stripe(column: u32, row: u32) -> (u8, u8, u8) {
+    if row == 0 { return if column == 1 { BLUE } else { RED } }
+    match column { 0 => GREEN, 1 => RED, _ => BLUE }
+}
+
+/// A 3 × 2 Mosaic, Repeat Radius 0, whose Tiles are colored as `stripe` says, filled from
+/// `red.png`, `colors/blue.png` and `colors/green.png`.
+priv fn striped_mosaic(f: Fixture, seed: u64) -> Mosaic needs { std.sys.Fs, std.tasks.Tasks } fails { BuildError, std.sys.IoError, image.Error } {
+    add_source_image(f, "red.png", plain(8, 8, RED))?
+    add_source_image(f, "colors/blue.png", plain(8, 8, BLUE))?
+    add_source_image(f, "colors/green.png", plain(8, 8, GREEN))?
+    let target_image = set_target_image(f, painted(30, 20, { x, y => stripe(x / 10, y / 10) }))?
+    let built = build_quietly(f, target_image, BuildSettings { tiles_across: 3, repeat_radius: 0, seed })?
+    move built.mosaic
+}
+
+/// A 2 × 1 Mosaic whose left Tile is filled from `red.png` and right Tile from `blue.png`.
+priv fn build_red_and_blue(f: Fixture) -> Built needs { std.sys.Fs, std.tasks.Tasks } fails { BuildError, std.sys.IoError, image.Error } {
+    add_source_image(f, "red.png", plain(8, 8, RED))?
+    add_source_image(f, "blue.png", plain(8, 8, BLUE))?
+    let target_image = set_target_image(f, red_then_blue(20, 10))?
+    build_across(f, target_image, 2)?
+}
+
+/// Red on its left half and blue on its right.
+priv fn red_then_blue(w: u32, h: u32) -> image.Image { painted(w, h, { x, _ => if x < w / 2 { RED } else { BLUE } }) }
+
+/// The name of the file filling the Tile at `column`, `row`.
+priv fn name_at(m: Mosaic, column: u32, row: u32) -> str {
+    let .Some(source_image) = m.source_image_at(tile_at(column, row)) else { return "" }
+    source_image.file_name()
+}
+
+priv fn credit_at(m: Mosaic, column: u32, row: u32) -> Option<Credit> {
+    let .Some(source_image) = m.source_image_at(tile_at(column, row)) else { return .None }
+    source_image.credit.clone()
+}
+
+/// The identity of the Source Image filling each Tile, row by row.
+priv fn mapping(m: Mosaic) -> str {
+    let out = ""
+    for index in m.tile_source_images { out.push(m.source_images[index].id.hex()) }
+    out
+}
+
+priv fn messages(r: BuildReport) -> Vec<str> {
+    let all: Vec<str> = []
+    for warning in r.warnings { all.push(warning.message()) }
+    all
+}
+
+/// The Original of `source_image`, scaled down to fit within `max_side`, if it is reachable.
+priv fn original_of(m: Mosaic, source_image: SourceImage, max_side: u32) -> Option<image.Image> needs { std.sys.Fs } {
+    read_original(m.path_of(source_image), source_image.id, max_side)
+}

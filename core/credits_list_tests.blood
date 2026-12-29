@@ -1,0 +1,163 @@
+namespace mosaic_maker.core
+
+priv const FULL_HEADER: str = "path,artist,title,date,collection,link\n"
+
+test "the Credits List credits the Target Image, then each Source Image with its Tiles" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        add_target_image_credits_file(f, "${FULL_HEADER}target.png,Katsushika Hokusai,The Great Wave,c. 1831,The Met,https://example.org/wave\n")?
+        credits_file(f, "${FULL_HEADER}red.png,Utagawa Hiroshige,Red Fuji,1830,CMA 1998.192,https://example.org/red\ncolors/blue.png,Adolphe Braun,Blue Sea,c. 1869,,\n")?
+        // Red fills 3 Tiles, blue 2 and green 1.
+        let lines: Vec<str> = [
+            "## Target Image"
+            ""
+            "Katsushika Hokusai, [*The Great Wave*](https://example.org/wave), c. 1831, The Met"
+            ""
+            "## Source Images"
+            ""
+            "| Artist | Title | Date | Collection | Tiles |"
+            "| --- | --- | --- | --- | ---: |"
+            "| Adolphe Braun | Blue Sea | c. 1869 |  | 2 |"
+            "| Utagawa Hiroshige | [Red Fuji](https://example.org/red) | 1830 | CMA 1998.192 | 3 |"
+            ""
+            "## Without a Credit"
+            ""
+            "| File | Tiles |"
+            "| --- | ---: |"
+            "| green.png | 1 |"
+            ""
+        ]
+        assert striped_mosaic(f, 0)?.credits_list() == std.text.join(lines, "\n")
+    }
+}
+
+/// A one-row Mosaic of Source Images at `paths`, each a distinct gray filling one Tile, in
+/// order, credited by `credits` in the Source Library.
+priv fn one_tile_each(f: Fixture, paths: [str], credits: str) -> Mosaic needs { std.sys.Fs, std.tasks.Tasks } fails { BuildError, std.sys.IoError, image.Error } {
+    credits_file(f, credits)?
+    let count = paths.len()
+    for i in 0..count { add_source_image(f, paths[i], plain(8, 8, gray((i * 255 / count).to_u8())))? }
+    let target = painted(10 * count.to_u32(), 10, { x, _ => gray((x.to_u64() / 10 * 255 / count).to_u8()) })
+    let target_image = set_target_image(f, target)?
+    let built = build_quietly(f, target_image, BuildSettings { tiles_across: count.to_u32(), repeat_radius: 0, seed: 0 })?
+    move built.mosaic
+}
+
+/// The rows of the Source Images table in `m`'s Credits List.
+priv fn source_image_rows(m: Mosaic) -> Vec<str> {
+    let rows: Vec<str> = []
+    let in_table = false
+    for line in m.credits_list().lines() {
+        if line == "| --- | --- | --- | --- | ---: |" { in_table = true } else if in_table {
+            if !line.starts_with("|") { return rows }
+            rows.push(line.clone())
+        }
+    }
+    rows
+}
+
+priv fn target_line(m: Mosaic) -> str { m.credits_list().lines()[2].clone() }
+
+test "Source Images are sorted by artist then title ignoring case, with no artist last, then file name" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let paths: [str; 7] = ["a.png", "z/b.png", "c.png", "d.png", "a/e.png", "f.png", "g.png"]
+        let mosaic = one_tile_each(f, paths, "path,artist,title,date\na.png,utagawa,B,\nz/b.png,Abraham,z,\nc.png,,Alpha,\nd.png,Utagawa,a,\na/e.png,abraham,Z,\nf.png,,beta,\ng.png,,,1900\n")?
+        assert source_image_rows(mosaic) == [
+            "| Abraham | z |  |  | 1 |"
+            "| abraham | Z |  |  | 1 |"
+            "| Utagawa | a |  |  | 1 |"
+            "| utagawa | B |  |  | 1 |"
+            "|  | Alpha |  |  | 1 |"
+            "|  | beta |  |  | 1 |"
+            "|  |  | 1900 |  | 1 |"
+        ]
+    }
+}
+
+test "only a web link links a title, and a link without a title stands in for it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let paths: [str; 5] = ["a.png", "b.png", "c.png", "d.png", "e.png"]
+        let mosaic = one_tile_each(f, paths, "path,artist,title,link\na.png,A,Web,https://example.org/a\nb.png,B,File,file:///etc/passwd\nc.png,C,Script,javascript:alert(1)\nd.png,D,,http://example.org/d\ne.png,E,,pages/e.html\n")?
+        assert source_image_rows(mosaic) == [
+            "| A | [Web](https://example.org/a) |  |  | 1 |"
+            "| B | File |  |  | 1 |"
+            "| C | Script |  |  | 1 |"
+            "| D | [http://example.org/d](http://example.org/d) |  |  | 1 |"
+            "| E | pages/e.html |  |  | 1 |"
+        ]
+    }
+}
+
+test "the Target Image's line is its file name, or its Credit less any unknown fields" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        assert target_line(striped_mosaic(f, 0)?) == "target.png"
+        add_target_image_credits_file(f, "path,artist,title,date,collection,link\ntarget.png,,The Great Wave,,The Met,file:///wave.html\n")?
+        assert target_line(striped_mosaic(f, 0)?) == "*The Great Wave*, The Met"
+        add_target_image_credits_file(f, "path,artist,link\ntarget.png,Katsushika Hokusai,https://example.org/wave\n")?
+        assert target_line(striped_mosaic(f, 0)?) == "Katsushika Hokusai, [*https://example.org/wave*](https://example.org/wave)"
+    }
+}
+
+test "every field is escaped for Markdown with its whitespace collapsed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        add_target_image_credits_file(f, "path,artist,title,date,link\ntarget.png,Hokusai | Studio,The *Great*  Wave,\"c.\n\t1831\",https://example.org/wave_(1)|2\n")?
+        let paths: [str; 2] = ["a.png", "no_credit [copy].png"]
+        let mosaic = one_tile_each(f, paths, "path,artist,title,collection\na.png,<b>Smith</b>   & Jones,`Code` _under_ [x](y) ~s~ back\\slash,A | B\n")?
+        assert target_line(mosaic) == "Hokusai \\| Studio, [*The \\*Great\\* Wave*](https://example.org/wave_%281%29%7C2), c. 1831"
+        assert source_image_rows(mosaic) == ["| \\<b\\>Smith\\</b\\> & Jones | \\`Code\\` \\_under\\_ \\[x\\](y) \\~s\\~ back\\\\slash |  | A \\| B | 1 |"]
+        assert mosaic.credits_list().ends_with("| File | Tiles |\n| --- | ---: |\n| no\\_credit \\[copy\\].png | 1 |\n")
+    }
+}
+
+test "entities, line starts and images are escaped but plain ampersands and full stops are not" {
+    let cases = [
+        ("1. Not a list", "1\\. Not a list"), ("Fish &amp; Chips", "Fish \\&amp; Chips")
+        ("# Not a heading", "\\# Not a heading"), ("&#38; &#x26; &copy; kept", "\\&#38; \\&#x26; \\&copy; kept")
+        ("1998.192", "1998.192"), ("No. 5", "No. 5"), ("#1", "\\#1"), ("-1", "\\-1"), ("+", "\\+"), ("1.", "1\\.")
+        ("+ Not a list", "\\+ Not a list"), ("Look![x](y)", "Look\\!\\[x\\](y)"), ("2)", "2\\)"), ("3.", "3\\.")
+        ("Adolphe Braun & Co.", "Adolphe Braun & Co."), ("1. 2", "1\\. 2"), ("a & b; c", "a & b; c")
+        ("12) Not a list", "12\\) Not a list"), ("Wow! [x]", "Wow! \\[x\\]"), ("12.5", "12.5"), ("10 1)", "10 1)")
+        ("Café — Ōkubo", "Café — Ōkubo"), ("", "")
+    ]
+    for case in cases { assert escaped_for_markdown(case.0) == case.1 }
+}
+
+test "the Without a Credit section is left out when every Source Image has a Credit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        credits_file(f, "path,title\nred.png,Red\ncolors/blue.png,Blue\ncolors/green.png,Green\n")?
+        assert striped_mosaic(f, 0)?.credits_list().ends_with("| --- | --- | --- | --- | ---: |\n|  | Blue |  |  | 2 |\n|  | Green |  |  | 1 |\n|  | Red |  |  | 3 |\n")
+    }
+}
+
+test "saving the Credits List replaces any file there, and fails in a missing folder" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let mosaic = striped_mosaic(f, 0)?
+        let path = path_in(f, "stripes-credits.md")
+        std.sys.Fs.write(path, std.bytes.of_str("an older Credits List"))?
+        mosaic.save_credits_list(path)?
+        assert std.sys.Fs.read_text(path)? == mosaic.credits_list()
+        assert (try mosaic.save_credits_list(path_in(f, "missing folder/credits.md"))).is_err()
+        // Nothing half-written is left behind.
+        for entry in std.sys.Fs.list(f.folder)? { assert !entry.name.ends_with(".tmp") }
+    }
+}

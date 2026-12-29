@@ -1,0 +1,73 @@
+namespace mosaic_maker.app
+
+// Shared by the test files: a Target Image of four color stripes and a Source Library with a
+// picture of each color.
+
+priv const TILES_ACROSS: u32 = 8
+priv const ROWS: u32 = 4
+
+priv struct Fixture { folder: str }
+
+priv fn stripe(index: u32) -> (str, u8, u8, u8) {
+    match index {
+        0 => ("red.png", 220, 40, 40)
+        1 => ("green.png", 40, 180, 70)
+        2 => ("blue.png", 40, 90, 220)
+        _ => ("yellow.png", 240, 200, 40)
+    }
+}
+
+priv fn path_in(f: Fixture, name: str) -> str { std.path.join(f.folder, name) }
+priv fn library_of(f: Fixture) -> str { path_in(f, "library") }
+priv fn cache_of(f: Fixture) -> mosaic_maker.core.AnalysisCache { mosaic_maker.core.AnalysisCache.in_folder(path_in(f, "cache")) }
+
+priv fn fixture_in(t: std.r#test.TempDir) -> Fixture needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let f = Fixture { folder: t.path() }
+    std.sys.Fs.make_dir_all(library_of(f))?
+    for i in 0..4u32 {
+        let s = stripe(i)
+        std.sys.Fs.write(std.path.join(library_of(f), s.0), image.png_encode(mosaic_maker.core.solid(64, 64, s.1, s.2, s.3))?)?
+    }
+    let pixels: Vec<u8> = []
+    for _ in 0..ROWS * 10 {
+        for x in 0..TILES_ACROSS * 10 {
+            let s = stripe(x / 20)
+            pixels.push_bytes([s.1, s.2, s.3, 255])
+        }
+    }
+    let target = image.Image { w: TILES_ACROSS * 10, h: ROWS * 10, pixels: move pixels }
+    std.sys.Fs.write(path_in(f, "target.png"), image.png_encode(target)?)?
+    f
+}
+
+/// The Target Image and Source Library chosen, with settings that fill each stripe with its own
+/// Source Image throughout.
+priv fn setup_of(f: Fixture) -> Setup {
+    Setup {
+        target_image: .Some(path_in(f, "target.png"))
+        source_library: .Some(library_of(f))
+        settings: mosaic_maker.core.BuildSettings { tiles_across: TILES_ACROSS, repeat_radius: 0, seed: 0 }
+    }
+}
+
+/// Runs `job` and takes in all it reports. Gives the picture of a Mosaic newly shown.
+priv fn run(f: Fixture, mut s: Session, move job: Job, cancelled: bool = false) -> Option<image.Image> needs { std.sys.Fs, std.tasks.Tasks } {
+    let picture: Option<image.Image> = .None
+    let events: Vec<Event> = []
+    run_job(move job, cache_of(f), { move e =>
+        events.push(move e)
+        !cancelled
+    })
+    for event in events {
+        if s.receive(event.clone()) is .Some(p) { picture = .Some(p.clone()) }
+    }
+    picture
+}
+
+/// A Session showing the fixture's Mosaic, with nothing running.
+priv fn built_session(f: Fixture) -> Session needs { std.sys.Fs, std.tasks.Tasks } fails { Refused } {
+    let s = Session.new(setup_of(f))
+    let job = s.build()?
+    let _ = run(f, mut s, move job)
+    s
+}

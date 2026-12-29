@@ -1,0 +1,110 @@
+namespace mosaic_maker.core
+
+test "every Tile a Source Image fills is found" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let mosaic = striped_mosaic(f, 0)?
+        assert mosaic.tiles_filled_by(mosaic.source_images[0].id) == [tile_at(0, 0), tile_at(2, 0), tile_at(1, 1)]
+        assert mosaic.tiles_filled_by(mosaic.source_images[1].id) == [tile_at(1, 0), tile_at(2, 1)]
+        assert mosaic.tiles_filled_by(mosaic.source_images[2].id) == [tile_at(0, 1)]
+        assert mosaic.tiles_filled_by(SourceImageId.of_contents(b"unused")).is_empty()
+        assert mosaic.source_images[1].file_name() == "blue.png"
+        assert mosaic.path_of(mosaic.source_images[1]) == std.path.join(library_of(f), "colors/blue.png")
+    }
+}
+
+/// 400 × 200, with green bands either side of a central square that is red on its left half
+/// and blue on its right.
+priv fn banded_red_blue() -> image.Image {
+    painted(400, 200, { x, _ => if x < 100 || x >= 300 { GREEN } else if x < 200 { RED } else { BLUE } })
+}
+
+/// Whether `thumbnail` shows `banded_red_blue` center-cropped and unaltered: red on the left,
+/// blue on the right, no green. Pixels near the red-blue edge may blend from scaling.
+priv fn is_banded_thumbnail(thumbnail: image.Image) -> bool {
+    if thumbnail.w != THUMBNAIL_SIZE || thumbnail.h != THUMBNAIL_SIZE { return false }
+    for y in 0..THUMBNAIL_SIZE { for x in 0..THUMBNAIL_SIZE {
+        if x + 4 < 64 && pixel(thumbnail, x, y) != RED { return false }
+        if x >= 68 && pixel(thumbnail, x, y) != BLUE { return false }
+    } }
+    true
+}
+
+test "every Source Image used has a Thumbnail, center-cropped to 128 px and unaltered, from the cache too" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        add_source_image(f, "banded.png", banded_red_blue())?
+        add_source_image(f, "tiny_gray.png", plain(4, 4, gray(90)))?
+        let target_image = set_target_image(f, painted(40, 20, { x, _ => if x < 20 { RED } else { gray(90) } }))?
+        let first = build_across(f, target_image, 2)?
+        assert name_at(first.mosaic, 0, 0) == "banded.png" && is_banded_thumbnail(first.mosaic.source_images[0].thumbnail)
+        assert name_at(first.mosaic, 1, 0) == "tiny_gray.png"
+        assert same_picture(first.mosaic.source_images[1].thumbnail, plain(128, 128, gray(90)))
+
+        let second = build_across(f, target_image, 2)?
+        assert second.report.stats.cache_hits == 2 && is_banded_thumbnail(second.mosaic.source_images[0].thumbnail)
+        let thumbnails = path_in(f, "cache/thumbnails")
+        for entry in std.sys.Fs.list(thumbnails)? { std.sys.Fs.write(std.path.join(thumbnails, entry.name), std.bytes.of_str("garbage"))? }
+        let third = build_across(f, target_image, 2)?
+        assert third.report.stats.cache_hits == 2 && is_banded_thumbnail(third.mosaic.source_images[0].thumbnail)
+    }
+}
+
+test "the Original is shown whole and scaled down to fit, never up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        add_source_image(f, "banded.png", banded_red_blue())?
+        let target_image = set_target_image(f, red_then_blue(20, 20))?
+        let mosaic = move build_across(f, target_image, 1)?.mosaic
+        let .Some(original) = original_of(mosaic, mosaic.source_images[0], 100) else { assert false; return }
+        assert original.w == 100 && original.h == 50
+        assert pixel(original, 5, 25) == GREEN && pixel(original, 37, 25) == RED
+        assert pixel(original, 62, 25) == BLUE && pixel(original, 94, 25) == GREEN
+        let .Some(whole) = original_of(mosaic, mosaic.source_images[0], 1000) else { assert false; return }
+        assert same_picture(whole, banded_red_blue())
+    }
+}
+
+test "an Original that was deleted or edited is unreachable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let mosaic = move build_red_and_blue(f)?.mosaic
+        std.sys.Fs.remove(std.path.join(library_of(f), "red.png"))?
+        add_source_image(f, "blue.png", plain(8, 8, (0, 0, 254)))?
+        assert original_of(mosaic, mosaic.source_images[0], 100) is .None
+        assert original_of(mosaic, mosaic.source_images[1], 100) is .None
+    }
+}
+
+test "a rendered Mosaic larger than a limit is drawn smaller, keeping its shape" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        // 3 × 2 Tiles, so 96 × 64 pixels rendered.
+        let mosaic = striped_mosaic(f, 0)?
+        let small = mosaic.rendered_within(48)
+        assert small.w == 48 && small.h == 32
+        assert pixel(small, 8, 8) == RED && pixel(small, 24, 8) == BLUE && pixel(small, 8, 24) == GREEN
+        assert same_picture(mosaic.rendered_within(96), mosaic.rendered())
+        assert same_picture(mosaic.rendered_within(4096), mosaic.rendered())
+        let tiny = mosaic.rendered_within(2)
+        assert tiny.w == 2 && tiny.h == 1
+    }
+}
+
+test "identities are written as hex and read back" {
+    let id = SourceImageId.of_contents(b"")
+    assert id.hex() == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    assert SourceImageId.from_hex(id.hex()) == .Some(id)
+    assert SourceImageId.from_hex("af13") is .None
+    assert SourceImageId.from_hex("zz1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262") is .None
+}

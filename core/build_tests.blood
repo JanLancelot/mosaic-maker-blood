@@ -1,0 +1,447 @@
+namespace mosaic_maker.core
+
+test "a solid red target area receives the solid red Source Image" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        add_source_image(f, "green.png", plain(8, 8, GREEN))?
+        let built = build_red_and_blue(f)?
+        assert name_at(built.mosaic, 0, 0) == "red.png"
+        assert name_at(built.mosaic, 1, 0) == "blue.png"
+        let rendered = built.mosaic.rendered()
+        for y in 0..RENDERED_TILE_SIZE { for x in 0..RENDERED_TILE_SIZE { assert pixel(rendered, x, y) == RED } }
+    }
+}
+
+/// A horizontal ramp from gray level `left` to gray level `right`.
+priv fn gradient(w: u32, h: u32, left: f64, right: f64) -> image.Image {
+    painted(w, h, { x, _ => gray((left + x.to_f64() / (w - 1).to_f64() * (right - left)).round().to_u8()) })
+}
+
+test "a tile dark on its left and bright on its right prefers the matching gradient over the same average color" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        // Sorted first, so a matcher that only compares average colors would pick it.
+        add_source_image(f, "average_gray.png", plain(30, 30, gray(143)))?
+        add_source_image(f, "gradient.png", gradient(30, 30, 0.0, 255.0))?
+        let target_image = set_target_image(f, gradient(30, 30, 40.0, 220.0))?
+        assert name_at(build_across(f, target_image, 1)?.mosaic, 0, 0) == "gradient.png"
+    }
+}
+
+test "rows follow the Target Image's shape and the leftover edge is cropped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        add_source_image(f, "red.png", plain(8, 8, RED))?
+        // 4 Tiles Across makes each Tile 25 px, so 70 px holds 2.8 rows: 2 whole rows fit.
+        let target_image = set_target_image(f, plain(100, 70, RED))?
+        let mosaic = move build_across(f, target_image, 4)?.mosaic
+        assert mosaic.tiles_across() == 4 && mosaic.rows == 2
+        assert mosaic.source_image_at(tile_at(3, 1)).is_some()
+        assert mosaic.source_image_at(tile_at(0, 2)).is_none()
+        assert mosaic.source_image_at(tile_at(4, 0)).is_none()
+        let rendered = mosaic.rendered()
+        assert rendered.w == 4 * RENDERED_TILE_SIZE && rendered.h == 2 * RENDERED_TILE_SIZE
+    }
+}
+
+test "Source Images are center-cropped to a square before matching" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        // Red in its central square, with green bands either side that the crop removes.
+        add_source_image(f, "banded.png", painted(30, 10, { x, _ => if x >= 10 && x < 20 { RED } else { GREEN } }))?
+        add_source_image(f, "dark_red.png", plain(10, 10, (180, 0, 0)))?
+        let target_image = set_target_image(f, plain(10, 10, RED))?
+        let mosaic = move build_across(f, target_image, 1)?.mosaic
+        assert name_at(mosaic, 0, 0) == "banded.png"
+        assert same_picture(mosaic.rendered(), plain(32, 32, RED))
+    }
+}
+
+test "Source Images in nested subfolders are found and located relative to the Source Library" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        add_source_image(f, "blue.png", plain(8, 8, BLUE))?
+        add_source_image(f, "artists/someone/red.png", plain(8, 8, RED))?
+        let target_image = set_target_image(f, plain(10, 10, RED))?
+        let mosaic = move build_across(f, target_image, 1)?.mosaic
+        assert mosaic.source_images[0].last_known_path == "artists/someone/red.png"
+    }
+}
+
+/// Whether (x, y) is in the 10 × 10 center of a 30 × 30 picture.
+priv fn is_center(x: u32, y: u32) -> bool { x >= 10 && x < 20 && y >= 10 && y < 20 }
+
+/// Transparent black around an opaque red center.
+priv fn transparent_around_red() -> image.Image {
+    let picture = painted(30, 30, { x, y => if is_center(x, y) { RED } else { gray(0) } })
+    for y in 0..30u32 { for x in 0..30u32 {
+        if !is_center(x, y) { picture.pixels[(y * 30 + x).to_u64() * 4 + 3] = 0 }
+    } }
+    picture
+}
+
+test "a Source Image transparent apart from a red center is shown as red on white" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        add_source_image(f, "transparent.png", transparent_around_red())?
+        // Sorted first, so it would win a tie.
+        add_source_image(f, "black_around_red.png", painted(30, 30, { x, y => if is_center(x, y) { RED } else { gray(0) } }))?
+        let target_image = set_target_image(f, painted(30, 30, { x, y => if is_center(x, y) { RED } else { gray(255) } }))?
+        let mosaic = move build_across(f, target_image, 1)?.mosaic
+        assert name_at(mosaic, 0, 0) == "transparent.png"
+        let rendered = mosaic.rendered()
+        assert pixel(rendered, 0, 0) == gray(255)
+        assert pixel(rendered, 16, 16) == RED
+        let .Some(original) = original_of(mosaic, mosaic.source_images[0], 100) else { assert false; return }
+        assert pixel(original, 0, 0) == gray(255) && pixel(original, 15, 15) == RED
+    }
+}
+
+test "partly transparent pixels are composited on white, rounding to nearest" {
+    let picture = image.Image { w: 3, h: 1, pixels: [100, 0, 255, 128, 10, 20, 30, 255, 1, 2, 3, 0] }
+    on_white(mut picture)
+    assert pixel(picture, 0, 0) == (177, 127, 255)
+    assert pixel(picture, 1, 0) == (10, 20, 30)
+    assert pixel(picture, 2, 0) == gray(255)
+}
+
+test "HEIC, non-image, unsupported and corrupt files are skipped, each with a reason" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        add_source_image(f, "red.png", plain(8, 8, RED))?
+        add_file(f, "phone/holiday.heic", b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic")?
+        add_file(f, "notes.txt", b"not a picture")?
+        add_file(f, "moving.gif", b"GIF89a\x01\x00\x01\x00")?
+        let png = image.png_encode(gradient(64, 64, 0.0, 255.0))?
+        add_file(f, "broken.png", png.view_of()[0..png.len() / 2])?
+        let target_image = set_target_image(f, plain(10, 10, RED))?
+        let report = move build_across(f, target_image, 1)?.report
+        let said = messages(report)
+        assert said.len() == 4
+        assert said[0].starts_with("skipped broken.png: the image is corrupt (")
+        assert said[1] == "skipped moving.gif: Gif isn't supported"
+        assert said[2] == "skipped notes.txt: not an image"
+        assert said[3] == "skipped phone/holiday.heic: HEIC isn't supported"
+        assert report.skipped_files() == said
+        assert report.stats.source_images == 1
+    }
+}
+
+test "a linked folder is skipped with a reason rather than followed, and a linked file is used" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        std.sys.Fs.write(path_in(f, "outside.png"), image.png_encode(plain(8, 8, RED))?)?
+        std.sys.Fs.symlink(path_in(f, "outside.png"), std.path.join(library_of(f), "linked.png"))?
+        // Linking back to the Source Library itself would loop forever if followed.
+        std.sys.Fs.symlink(library_of(f), std.path.join(library_of(f), "loop"))?
+        let target_image = set_target_image(f, plain(10, 10, RED))?
+        let built = build_across(f, target_image, 1)?
+        assert built.report.warnings == [BuildWarning.SkippedFile { path: "loop", reason: .LinkedFolder }]
+        assert name_at(built.mosaic, 0, 0) == "linked.png"
+    }
+}
+
+test "hidden files are left out without a warning" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        add_source_image(f, "red.png", plain(8, 8, RED))?
+        add_file(f, ".DS_Store", b"Finder's folder settings")?
+        add_source_image(f, ".thumbnails/blue.png", plain(8, 8, BLUE))?
+        let target_image = set_target_image(f, plain(10, 10, BLUE))?
+        let report = move build_across(f, target_image, 1)?.report
+        assert report.warnings.is_empty() && report.stats.source_images == 1
+    }
+}
+
+test "a file's identity follows its contents, not its path" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        add_source_image(f, "red.png", plain(8, 8, RED))?
+        add_source_image(f, "copies/red.png", plain(8, 8, RED))?
+        let target_image = set_target_image(f, plain(10, 10, RED))?
+        let first = build_across(f, target_image, 1)?
+        assert first.report.stats.source_images == 1
+        std.sys.Fs.remove(std.path.join(library_of(f), "copies/red.png"))?
+        std.sys.Fs.rename(std.path.join(library_of(f), "red.png"), std.path.join(library_of(f), "copies/renamed.png"))?
+        let moved = build_across(f, target_image, 1)?
+        assert moved.mosaic.source_images[0].id == first.mosaic.source_images[0].id
+        assert moved.mosaic.source_images[0].last_known_path == "copies/renamed.png"
+        add_source_image(f, "copies/renamed.png", painted(8, 8, { x, y => if x + y == 0 { (254, 0, 0) } else { RED } }))?
+        let edited = build_across(f, target_image, 1)?
+        assert edited.mosaic.source_images[0].id != first.mosaic.source_images[0].id
+    }
+}
+
+/// The path and contents hash of every file under `folder`, so any write inside it shows up.
+priv fn folder_contents(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<str> = []
+    let folders: Vec<str> = [folder.clone()]
+    while (try folders.pop()).ok() is .Some(at) {
+        for entry in std.sys.Fs.list(at)? {
+            let path = std.path.join(at, entry.name)
+            if entry.kind is .Dir { folders.push(path) } else {
+                found.push("$path ${SourceImageId.of_contents(std.sys.Fs.read(path)?.view_of()).hex()}")
+            }
+        }
+    }
+    found.sort()
+    found
+}
+
+test "a second build reuses the cached analysis, builds the same Mosaic, and never writes in the Source Library" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let first = build_red_and_blue(f)?
+        let before = folder_contents(library_of(f))?
+        let second = build_across(f, path_in(f, "target.png"), 2)?
+        assert first.report.stats.cache_hits == 0 && second.report.stats.cache_hits == 2
+        assert same_picture(first.mosaic.rendered(), second.mosaic.rendered())
+        assert folder_contents(library_of(f))? == before
+    }
+}
+
+test "a cache folder inside the Source Library is never written" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        add_source_image(f, "red.png", plain(8, 8, RED))?
+        let target_image = set_target_image(f, plain(10, 10, RED))?
+        let before = folder_contents(library_of(f))?
+        let cache = AnalysisCache.in_folder(std.path.join(library_of(f), "nested/cache"))
+        let settings = BuildSettings { tiles_across: 1, repeat_radius: 0, seed: 0 }
+        for _ in 0..2u32 {
+            let built = build(target_image, library_of(f), settings, cache, { _ => true })?
+            assert built.report.stats.cache_hits == 0
+            assert same_picture(built.mosaic.source_images[0].thumbnail, plain(THUMBNAIL_SIZE, THUMBNAIL_SIZE, RED))
+        }
+        assert folder_contents(library_of(f))? == before
+    }
+}
+
+test "corrupt cache entries are recomputed rather than failing the build" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let first = build_red_and_blue(f)?
+        let entries: u64 = 0
+        for kind in ["analysis", "thumbnails"] {
+            let folder = std.path.join(path_in(f, "cache"), kind)
+            for entry in std.sys.Fs.list(folder)? {
+                let path = std.path.join(folder, entry.name)
+                let contents = std.sys.Fs.read(path)?
+                contents.truncate(contents.len() / 2)
+                std.sys.Fs.write(path, contents)?
+                entries += 1
+            }
+        }
+        assert entries == 4
+        let second = build_across(f, path_in(f, "target.png"), 2)?
+        let third = build_across(f, path_in(f, "target.png"), 2)?
+        assert second.report.stats.cache_hits == 0 && third.report.stats.cache_hits == 2
+        assert same_picture(first.mosaic.rendered(), second.mosaic.rendered())
+    }
+}
+
+/// Adds `count` slightly different shades of red to the Source Library.
+priv fn add_reds(f: Fixture, count: u8) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    for i in 0..count { add_source_image(f, "red_${i.to_u32() + 10}.png", plain(4, 4, (255 - i, i, 0)))? }
+}
+
+/// How many Tiles apart `a` and `b` are, counting diagonal steps as one.
+priv fn steps_apart(a: Tile, b: Tile) -> u32 {
+    let across = if a.column > b.column { a.column - b.column } else { b.column - a.column }
+    let down = if a.row > b.row { a.row - b.row } else { b.row - a.row }
+    std.num.max<u32>(across, down)
+}
+
+/// The Repeat Radius each Tile was filled with, given the radius asked for.
+priv fn radius_used(r: BuildReport, asked: u32, tile: Tile) -> u32 {
+    for warning in r.warnings {
+        if warning is .RepeatRadiusRelaxed { tile: relaxed, repeat_radius } && relaxed == tile { return repeat_radius }
+    }
+    asked
+}
+
+test "with a big enough Source Library no Source Image repeats within the Repeat Radius" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        // Each Tile has at most 24 others within a radius of 2, so 25 Source Images always suffice.
+        add_reds(f, 25)?
+        let target_image = set_target_image(f, plain(60, 60, RED))?
+        let built = build_quietly(f, target_image, BuildSettings { tiles_across: 6, repeat_radius: 2, seed: 1 })?
+        let filled = built.mosaic.tile_source_images.clone()
+        for i in 0..filled.len() { for j in i + 1..filled.len() {
+            assert filled[i] != filled[j] || steps_apart(built.mosaic.tile(i), built.mosaic.tile(j)) > 2
+        } }
+        assert built.report.warnings.is_empty()
+    }
+}
+
+test "with one Source Image every Tile but the first filled relaxes the Repeat Radius to 0" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        add_source_image(f, "red.png", plain(8, 8, RED))?
+        let target_image = set_target_image(f, plain(20, 20, RED))?
+        let report = move build_quietly(f, target_image, BuildSettings { tiles_across: 2, repeat_radius: 1, seed: 0 })?.report
+        assert report.relaxed_tile_count() == 3 && report.warnings.len() == 3
+        for warning in report.warnings { assert warning.message().starts_with("Repeat Radius relaxed to 0 for the Tile at column ") }
+    }
+}
+
+test "with a too small Source Library the Repeat Radius is relaxed only where needed, a step at a time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        add_reds(f, 4)?
+        let target_image = set_target_image(f, plain(50, 50, RED))?
+        let built = build_quietly(f, target_image, BuildSettings { tiles_across: 5, repeat_radius: 3, seed: 0 })?
+        let filled = built.mosaic.tile_source_images.clone()
+        assert built.report.relaxed_tile_count() > 0 && built.report.relaxed_tile_count() < filled.len()
+        let stepped = false
+        for i in 0..filled.len() {
+            let a = built.mosaic.tile(i)
+            let used = radius_used(built.report, 3, a)
+            if used == 1 || used == 2 { stepped = true }
+            for j in i + 1..filled.len() {
+                let b = built.mosaic.tile(j)
+                if filled[i] != filled[j] || steps_apart(a, b) > 3 { continue }
+                // Of two Tiles sharing a Source Image, the one filled later must have been allowed to.
+                assert std.num.min<u32>(used, radius_used(built.report, 3, b)) < steps_apart(a, b)
+            }
+        }
+        assert stepped
+    }
+}
+
+test "a seed always gives the same mapping, and different seeds different ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        add_reds(f, 12)?
+        let target_image = set_target_image(f, plain(80, 80, RED))?
+        let mappings: Vec<str> = []
+        for seed in [1u64, 2, 3, 1] {
+            mappings.push(mapping(build_quietly(f, target_image, BuildSettings { tiles_across: 8, repeat_radius: 1, seed })?.mosaic))
+        }
+        assert mappings[0] == mappings[3]
+        assert mappings[0] != mappings[1] && mappings[0] != mappings[2] && mappings[1] != mappings[2]
+    }
+}
+
+test "a build reports progress through each stage in order to completion" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        add_source_image(f, "red.png", plain(8, 8, RED))?
+        add_source_image(f, "blue.png", plain(8, 8, BLUE))?
+        let target_image = set_target_image(f, plain(40, 40, RED))?
+        let reports: Vec<Progress> = []
+        let settings = BuildSettings { tiles_across: 4, repeat_radius: 3, seed: 0 }
+        let _ = build(target_image, library_of(f), settings, cache_of(f), { p =>
+            reports.push(p)
+            true
+        })?
+        let stages: Vec<Stage> = []
+        for i in 0..reports.len() {
+            let p = reports[i]
+            assert p.done <= p.total
+            if p.done == 0 { stages.push(p.stage) }
+            if i + 1 == reports.len() || reports[i + 1].stage != p.stage { assert p.done == p.total }
+        }
+        assert stages == [Stage.AnalysingSourceImages, Stage.MatchingTiles, Stage.Rendering]
+    }
+}
+
+test "cancelling stops the build with nothing more reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        add_reds(f, 3)?
+        let target_image = set_target_image(f, plain(40, 40, RED))?
+        let settings = BuildSettings { tiles_across: 4, repeat_radius: 3, seed: 0 }
+        let reports: u64 = 0
+        let result = try build(target_image, library_of(f), settings, cache_of(f), { _ =>
+            reports += 1
+            false
+        })
+        assert result is .Err(e) && e == BuildError.Cancelled
+        assert reports == 1
+    }
+}
+
+test "a build that can't start says why" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let target_image = set_target_image(f, plain(40, 5, RED))?
+        assert (try build_across(f, path_in(f, "missing.png"), 1)) is .Err(missing) && missing is .TargetImage(_)
+        assert (try build_across(f, target_image, 41)) is .Err(wide) && wide == BuildError.TilesAcrossOutOfRange { width: 40 }
+        assert (try build_across(f, target_image, 0)) is .Err(none) && none == BuildError.TilesAcrossOutOfRange { width: 40 }
+        assert (try build_across(f, target_image, 4)) is .Err(short) && short == BuildError.TargetImageTooShort { tiles_across: 4 }
+        assert (try build_across(f, target_image, 8)) is .Err(empty) && empty.message() == "the Source Library contains no readable Source Images"
+        std.sys.Fs.remove_tree(library_of(f))?
+        assert (try build_across(f, target_image, 8)) is .Err(gone) && gone is .SourceLibrary(_)
+    }
+}
+
+test "paths are ordered part by part" {
+    let paths: Vec<str> = ["a.png", "a/z.png", "b.png", "a/b/c.png", "a b.png"]
+    paths.sort_by { a, b => path_order(a, b) }
+    assert paths == ["a/b/c.png", "a/z.png", "a b.png", "a.png", "b.png"]
+}
+
+test "a Source Library without a single usable picture says which files were skipped, and what to do about HEIC" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let target_image = set_target_image(f, plain(40, 40, RED))?
+        let heic = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic"
+        add_file(f, "IMG_0001.HEIC", heic)?
+        let .Err(one) = try build_across(f, target_image, 4) else { assert false; return }
+        assert one.message() == "the only file in the Source Library is HEIC, which isn't supported; export it as JPEG and try again"
+        add_file(f, "trip/IMG_0002.HEIC", heic)?
+        let .Err(all) = try build_across(f, target_image, 4) else { assert false; return }
+        assert all.message() == "all 2 files in the Source Library are HEIC, which isn't supported; export them as JPEG and try again"
+        assert all.skipped_files() == ["skipped IMG_0001.HEIC: HEIC isn't supported", "skipped trip/IMG_0002.HEIC: HEIC isn't supported"]
+        add_file(f, "notes.txt", b"hello")?
+        let .Err(most) = try build_across(f, target_image, 4) else { assert false; return }
+        assert most.message() == "the Source Library contains no readable Source Images: 2 of the 3 files skipped are HEIC, which isn't supported; export them as JPEG and try again"
+        // One usable picture is enough.
+        add_source_image(f, "red.png", plain(8, 8, RED))?
+        assert build_across(f, target_image, 4)?.report.skipped_files().len() == 3
+    }
+}

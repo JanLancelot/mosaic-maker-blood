@@ -1,0 +1,125 @@
+namespace mosaic_maker.core
+
+/// Side length, in pixels, of one Tile in a Mosaic's rendered picture.
+pub const RENDERED_TILE_SIZE: u32 = 32
+
+/// Side length, in pixels, of a Source Image's Thumbnail.
+pub const THUMBNAIL_SIZE: u32 = 128
+
+/// One square grid position in a Mosaic.
+@derive(Copy, Eq, Hash, Show)
+pub struct Tile { pub column: u32, pub row: u32 }
+
+/// Where the Tile is, for showing to the user: counted from 1, as people do.
+pub fn Tile.place(t: Tile) -> str { "column ${t.column + 1}, row ${t.row + 1}" }
+
+/// What identifies a Source Image: a hash of its file's contents (ADR 0003). Byte-identical
+/// files share one; any change to the bytes gives a new one.
+@derive(Copy, Eq, Hash, Show)
+pub struct SourceImageId { pub bytes: [u8; 32] }
+
+pub fn SourceImageId.of_contents(contents: [u8]) -> SourceImageId {
+    SourceImageId { bytes: std.hash.blake3(contents) }
+}
+
+/// The identity as 64 lowercase hex digits.
+pub fn SourceImageId.hex(id: SourceImageId) -> str {
+    let bytes: Vec<u8> = Vec.with_capacity(32)
+    for b in id.bytes { bytes.push(b) }
+    std.text.to_hex(bytes)
+}
+
+/// The identity written as by [[SourceImageId.hex]], in either case.
+pub fn SourceImageId.from_hex(hex: str) -> Option<SourceImageId> {
+    if hex.len() != 64 { return .None }
+    let decoded = try { std.text.from_hex(hex)? } catch { _ => return .None }
+    if decoded.len() != 32 { return .None }
+    let bytes = [0u8; 32]
+    for i in 0..32u64 { bytes[i] = decoded[i] }
+    .Some(SourceImageId { bytes })
+}
+
+/// One picture from the Source Library that fills Tiles in a Mosaic.
+pub struct SourceImage {
+    pub id: SourceImageId
+    /// Where the Source Image's file was last found, relative to the Source Library.
+    pub last_known_path: str
+    /// The Source Image center-cropped and scaled to `THUMBNAIL_SIZE` pixels square.
+    pub thumbnail: image.Image
+    /// Who made the Source Image and where it comes from, if its Credits File says.
+    pub credit: Option<Credit>
+}
+
+/// The name of the Source Image's file, for showing to the user.
+pub fn SourceImage.file_name(s: SourceImage) -> str { file_name_of(s.last_known_path) }
+
+/// The last part of `path`, or all of it if it has none.
+pub fn file_name_of(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+
+/// The choices that shape a Mosaic.
+@derive(Copy, Eq, Show)
+pub struct BuildSettings {
+    /// The number of Tile columns. The row count follows from the Target Image's shape.
+    pub tiles_across: u32
+    /// Within this many Tiles (Chebyshev distance) the same Source Image should not fill
+    /// two Tiles. 0 allows neighbours to repeat.
+    pub repeat_radius: u32
+    /// Decides the order Tiles are filled in; the same inputs and seed give the same Mosaic.
+    pub seed: u64
+}
+
+/// A grid of Tiles that recreates a Target Image, each Tile filled by one Source Image.
+pub struct Mosaic {
+    /// The Target Image the Mosaic recreates, as an absolute path.
+    pub target_image: str
+    /// Who made the Target Image and where it comes from, if the Credits File beside it said
+    /// when the Mosaic was built.
+    pub target_image_credit: Option<Credit>
+    /// The Source Library the Mosaic was built from, as an absolute path.
+    pub source_library: str
+    /// The settings the Mosaic was built with.
+    pub settings: BuildSettings
+    pub rows: u32
+    /// Every Source Image filling at least one Tile, each once.
+    pub source_images: Vec<SourceImage>
+    /// Row-major: the index into `source_images` filling each Tile.
+    pub tile_source_images: Vec<u64>
+}
+
+pub fn Mosaic.tiles_across(m: Mosaic) -> u32 { m.settings.tiles_across }
+
+/// The index into `source_images` of the one filling `tile`, or `None` if the Tile is outside
+/// the grid.
+pub fn Mosaic.source_image_index_at(m: Mosaic, tile: Tile) -> Option<u64> {
+    if tile.column >= m.settings.tiles_across || tile.row >= m.rows { return .None }
+    .Some(m.tile_source_images[tile.row.to_u64() * m.settings.tiles_across.to_u64() + tile.column.to_u64()])
+}
+
+/// The Source Image filling `tile`, or `None` if the Tile is outside the grid.
+pub fn Mosaic.source_image_at(m: Mosaic, tile: Tile) -> Option<view SourceImage> {
+    match m.source_image_index_at(tile) {
+        .Some(index) => m.source_images.get_view(index)
+        .None => .None
+    }
+}
+
+/// Where the file of `source_image` was last found: its last-known path within the
+/// Source Library the Mosaic was built from.
+pub fn Mosaic.path_of(m: Mosaic, source_image: SourceImage) -> str {
+    std.path.join(m.source_library, source_image.last_known_path)
+}
+
+/// The Tile at `index` in row-major order.
+pub fn Mosaic.tile(m: Mosaic, index: u64) -> Tile {
+    let across = m.settings.tiles_across.to_u64()
+    Tile { column: (index % across).to_u32(), row: (index / across).to_u32() }
+}
+
+/// Every Tile that the Source Image `id` fills, row by row. None if it isn't used.
+pub fn Mosaic.tiles_filled_by(m: Mosaic, id: SourceImageId) -> Vec<Tile> {
+    let filled: Vec<Tile> = []
+    for i in 0..m.tile_source_images.len() {
+        if m.source_images[m.tile_source_images[i]].id == id { filled.push(m.tile(i)) }
+    }
+    filled
+}

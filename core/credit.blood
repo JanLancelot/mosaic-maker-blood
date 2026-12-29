@@ -1,0 +1,147 @@
+namespace mosaic_maker.core
+
+/// The name of a Credits File.
+pub const CREDITS_FILE_NAME: str = "credits.csv"
+
+/// Who made a picture and where it comes from. Every field is free text, kept as written,
+/// and any of them may be unknown; a Credit has at least one known field.
+@derive(Eq, Show)
+pub struct Credit {
+    pub artist: Option<str>
+    pub title: Option<str>
+    pub date: Option<str>
+    pub collection: Option<str>
+    /// The link as written, whatever it points to. See [[Credit.web_link]] for one that is safe
+    /// to open.
+    pub link: Option<str>
+}
+
+/// `credit`, or `None` if every one of its fields is unknown.
+pub fn known_credit(move credit: Credit) -> Option<Credit> {
+    let known = credit.artist.is_some() || credit.title.is_some() || credit.date.is_some()
+        || credit.collection.is_some() || credit.link.is_some()
+    if known { .Some(move credit) } else { .None }
+}
+
+/// What to show as the title: the title, or the link as written in place of a missing one.
+/// `None` if it has neither.
+pub fn Credit.shown_title(c: Credit) -> Option<str> {
+    if c.title is .Some(title) { return .Some(title.clone()) }
+    c.link.clone()
+}
+
+/// The link, as written, if it is a well-formed `http` or `https` URL: the only links the app
+/// opens, so a Credits File can't make it open a file or run a script.
+pub fn Credit.web_link(c: Credit) -> Option<str> {
+    let .Some(link) = c.link else { return .None }
+    let url = try { std.url.parse(link)? } catch { _ => return .None }
+    let scheme = std.text.ascii_lower_str(url.scheme)
+    if (scheme == "http" || scheme == "https") && !url.host.is_empty() { .Some(link.clone()) } else { .None }
+}
+
+/// The Credits read from a Credits File, by path relative to its folder with `/` separators.
+pub struct Credits {
+    /// Every path the file names, in the order of its rows. `None` for a path whose row leaves
+    /// every field blank.
+    by_path: Map<str, Option<Credit>>
+    /// Every path the file names in more than one row, in the order they are first repeated.
+    pub repeated_paths: Vec<str>
+}
+
+pub fn Credits.none() -> Credits { Credits { by_path: Map.new(), repeated_paths: [] } }
+
+/// Reads the Credits File at `path`. A missing file gives no Credits. One that can't be read or
+/// parsed gives none either, with a warning. A path listed in more than one row takes its first
+/// row's Credit.
+pub fn Credits.read(path: str, credits_file: CreditsFileOf, mut warnings: Vec<BuildWarning>) -> Credits needs { std.sys.Fs } {
+    let contents = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) {
+                warnings.push(.UnreadableCreditsFile { credits_file, reason: .Unreadable(why_unreadable(kind)) })
+            }
+            return Credits.none()
+        }
+    }
+    match move Credits.parse(contents.view_of()) {
+        .Ok(credits) => credits
+        .Err(reason) => {
+            warnings.push(.UnreadableCreditsFile { credits_file, reason: move reason })
+            Credits.none()
+        }
+    }
+}
+
+/// The Credits in `contents`.
+pub fn Credits.parse(contents: [u8]) -> Result<Credits, CreditsFileError> {
+    let rows = try { csv_rows(contents)? } catch { e => return .Err(e.clone()) }
+    if rows.is_empty() { return .Err(.NoPathColumn) }
+    let .Some(path_column) = column(rows[0], "path") else { return .Err(.NoPathColumn) }
+    let artist = column(rows[0], "artist")
+    let title = column(rows[0], "title")
+    let date = column(rows[0], "date")
+    let collection = column(rows[0], "collection")
+    let link = column(rows[0], "link")
+
+    let credits = Credits.none()
+    for i in 1..rows.len() {
+        let .Some(path) = field(rows[i], .Some(path_column)) else { continue }
+        if credits.by_path.contains(path) {
+            if !credits.repeated_paths.contains(path) { credits.repeated_paths.push(move path) }
+            continue
+        }
+        let credit = known_credit(Credit {
+            artist: field(rows[i], artist)
+            title: field(rows[i], title)
+            date: field(rows[i], date)
+            collection: field(rows[i], collection)
+            link: field(rows[i], link)
+        })
+        credits.by_path.insert(move path, move credit)
+    }
+    .Ok(move credits)
+}
+
+/// Every row that isn't blank, each field trimmed.
+priv fn csv_rows(contents: [u8]) -> Vec<Vec<str>> fails { CreditsFileError } {
+    let rows: Vec<Vec<str>> = []
+    let cursor = csv.Cursor.new(csv.bom_len(contents), 1)
+    let record = csv.OwnedRecord.new()
+    loop {
+        let row = try { cursor.next_record(contents, csv.Options.rfc4180(), mut record)? } catch {
+            e => fail .Unparseable("$e")
+        }
+        let .Some(read) = row else { return rows }
+        if read.fields == 0 { continue }
+        let fields: Vec<str> = []
+        for i in 0..record.len() {
+            let text = try { std.text.from_utf8_slice(record.field(i))? } catch {
+                _ => fail .Unparseable("record ${rows.len() + 1} isn't valid UTF-8")
+            }
+            fields.push(text.trim())
+        }
+        rows.push(move fields)
+    }
+}
+
+priv fn column(headers: [str], name: str) -> Option<u64> {
+    for i in 0..headers.len() { if headers[i] == name { return .Some(i) } }
+    .None
+}
+
+priv fn field(row: [str], column: Option<u64>) -> Option<str> {
+    let .Some(i) = column else { return .None }
+    if i >= row.len() || row[i].is_empty() { return .None }
+    .Some(row[i].clone())
+}
+
+/// The Credit given for `relative_path`, if any.
+pub fn Credits.of(c: Credits, relative_path: str) -> Option<Credit> { c.by_path.lookup(relative_path) ?? .None }
+
+/// The paths the file names that are none of `relative_paths`, in the order of its rows.
+pub fn Credits.paths_naming_none_of(c: Credits, relative_paths: [str]) -> Vec<str> {
+    let named: Set<str> = Set.new()
+    for path in relative_paths { let _ = named.insert(path.clone()) }
+    let others: Vec<str> = []
+    for path in c.by_path.keys_view() { if !named.contains(path) { others.push(path.clone()) } }
+    others
+}

@@ -1,0 +1,440 @@
+namespace mosaic_maker.app
+
+priv fn at_most(text: str, count: u64) -> Vec<str> { lines_within(text, { line => line.len() <= count }) }
+
+test "long text is broken at spaces, slashes and hyphens, or else mid-word, losing nothing" {
+    assert at_most("/Users/someone/Pictures", 10) == ["/Users/", "someone/", "Pictures"]
+    assert at_most("Saved to /a/b.png.", 9) == ["Saved to", "/a/b.png."]
+    assert at_most("a-very-long-name", 7) == ["a-very-", "long-", "name"]
+    assert at_most("abcdefghij", 4) == ["abcd", "efgh", "ij"]
+    assert at_most("short", 10) == ["short"]
+    assert at_most("", 10).is_empty()
+    assert at_most("Ōkubo/北斎.png", 9) == ["Ōkubo/", "北斎.pn", "g"]
+}
+
+/// How many characters `text` has.
+priv fn length(text: str) -> u64 {
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    count
+}
+
+test "a long name keeps its start and its end" {
+    assert shortened("IMG_2069_lighthouse.png", { text => length(text) <= 11 }) == "IMG_2…e.png"
+    assert shortened("北斎の波と富士.png", { text => length(text) <= 7 }) == "北斎の…png"
+    assert shortened("red.png", { _ => true }) == "red.png" && shortened("red.png", { _ => false }) == "…"
+}
+
+test "a section lists at most so many lines and counts the rest" {
+    let lines: Vec<str> = []
+    for i in 0..MAX_LISTED + 7 { lines.push("line $i") }
+    let listed = first_listed(lines)
+    assert listed.len() == MAX_LISTED + 1 && listed[MAX_LISTED] == "…and 7 more."
+    assert first_listed(listed[0..3].to_vec()).len() == 3
+}
+
+test "pages cover exactly the Tiles in view, and only up close" {
+    let screen = mosaic_maker.core.ScreenRect { min: mosaic_maker.core.ScreenPoint { x: 0.0, y: 0.0 }, max: mosaic_maker.core.ScreenPoint { x: 800.0, y: 600.0 } }
+    let viewport = mosaic_maker.core.Viewport.fitting(60, 40, screen)
+    assert pages_in_view(viewport, screen, 2.0).is_empty()
+    for factor in [2.0f32, 1.5, 3.0, 10.0] {
+        viewport.zoom_about(mosaic_maker.core.ScreenPoint { x: 411.0, y: 299.0 }, factor)
+        let visible = viewport.visible_tiles(screen)
+        let pages = pages_in_view(viewport, screen, 2.0)
+        assert !pages.is_empty()
+        for row in visible.first_row..visible.end_row { for column in visible.first_column..visible.end_column {
+            let holding: u64 = 0
+            for page in pages {
+                let tiles = page.tiles(60, 40)
+                if column >= tiles.first_column && column < tiles.end_column && row >= tiles.first_row && row < tiles.end_row { holding += 1 }
+            }
+            assert holding == 1
+        } }
+    }
+}
+
+test "a page shows each Tile's Thumbnail in its place" {
+    let red = mosaic_maker.core.SourceImage { id: mosaic_maker.core.SourceImageId.of_contents(b"red"), last_known_path: "red.png", thumbnail: mosaic_maker.core.solid(128, 128, 255, 0, 0), credit: .None }
+    let blue = mosaic_maker.core.SourceImage { id: mosaic_maker.core.SourceImageId.of_contents(b"blue"), last_known_path: "blue.png", thumbnail: mosaic_maker.core.solid(128, 128, 0, 0, 255), credit: .None }
+    let filled: Vec<u64> = []
+    for i in 0..18u64 { filled.push(if i == 17 { 1 } else { 0 }) }
+    let mosaic = mosaic_maker.core.Mosaic {
+        target_image: "target.png", target_image_credit: .None, source_library: "library"
+        settings: mosaic_maker.core.BuildSettings { tiles_across: 18, repeat_radius: 0, seed: 0 }
+        rows: 1, source_images: [red, blue], tile_source_images: move filled
+    }
+    let small = DetailPage { tile_pixels: 64, column: 1, row: 0 }.picture(mosaic)
+    assert small.w == 128 && small.h == 64 && small.pixels[0] == 255 && small.pixels[64 * 4 + 2] == 255 && small.pixels[64 * 4] == 0
+    let large = DetailPage { tile_pixels: 128, column: 2, row: 0 }.picture(mosaic)
+    assert large.w == 256 && large.h == 128 && large.pixels[127 * 4] == 255 && large.pixels[128 * 4 + 2] == 255
+}
+
+test "typed numbers keep to their digits and range, and an emptied field changes nothing" {
+    let a = App.new(Setup { target_image: .None, source_library: .None, settings: mosaic_maker.core.BuildSettings { tiles_across: 60, repeat_radius: 3, seed: 5 } })
+    a.update(.Type { number: .TilesAcross, text: "1x2" })
+    assert a.typed(.TilesAcross) == "12" && a.session.setup().settings.tiles_across == 12
+    a.update(.Type { number: .TilesAcross, text: "999" })
+    assert a.typed(.TilesAcross) == "300"
+    a.update(.Type { number: .TilesAcross, text: "" })
+    assert a.typed(.TilesAcross) == "" && a.session.setup().settings.tiles_across == 300
+    a.update(.Step { number: .TilesAcross, up: true })
+    assert a.typed(.TilesAcross) == "300"
+    a.update(.Step { number: .RepeatRadius, up: false })
+    assert a.session.setup().settings.repeat_radius == 2
+    a.update(.Type { number: .Seed, text: "18446744073709551615" })
+    assert a.session.setup().settings.seed == std.u64.MAX
+    a.update(.Type { number: .Seed, text: "99999999999999999999999" })
+    assert a.typed(.Seed) == "18446744073709551615"
+}
+
+// The tests below send input through the drawn view, as the window would.
+
+priv fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    a.update(move msg)
+    move cmds
+}
+
+priv struct Shown { app: App, scene: ui.Scene<Msg>, shell: ui.FakeShell }
+
+priv fn shown(move app: App) -> Shown {
+    let s = Shown { app: move app, scene: ui.Scene.open<Msg>(512, 1100.0, 700.0), shell: ui.FakeShell {} }
+    s.scene.prefer(.Instant)
+    s.redraw()
+    s
+}
+
+priv fn Shown.redraw(mut s: Shown) {
+    s.scene.invalidate()
+    let _ = s.scene.step_with(s.app, mut s.shell, ui.OutlineText {}, draw)
+}
+
+priv fn Shown.input(mut s: Shown, input: ui.Input) {
+    s.scene.input_with(mut s.app, input, draw, on)
+    s.redraw()
+}
+
+priv fn Shown.click(mut s: Shown, x: f32, y: f32) {
+    s.input(.Move { x, y })
+    s.input(.Down { x, y })
+    s.input(.Up { x, y })
+}
+
+/// The middle of the Tile at `column`, `row`, in the window.
+priv fn Shown.tile(s: Shown, column: u32, row: u32) -> (f32, f32) {
+    let r = s.app.canvas.viewport.tile_rect(mosaic_maker.core.Tile { column, row })
+    (SETUP_WIDTH + (r.min.x + r.max.x) / 2.0, MENU_HEIGHT + (r.min.y + r.max.y) / 2.0)
+}
+
+priv fn app_showing(f: Fixture) -> App needs { std.sys.Fs, std.tasks.Tasks } {
+    let app = App.new(setup_of(f))
+    app.update(.Generate)
+    let asks = std.mem.replace<Vec<Ask>>(mut app.asks, [])
+    for ask in asks {
+        if ask is .Run(job) {
+            let events: Vec<Event> = []
+            run_job(job.clone(), cache_of(f), { move e =>
+                events.push(move e)
+                true
+            })
+            for event in events { app.receive(event.clone()) }
+        }
+    }
+    app
+}
+
+test "the pointer pins, pans and zooms the canvas, and Escape unpins" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let s = shown(app_showing(f))
+        assert s.app.session.shown().is_some() && s.app.canvas.pinned.is_none()
+
+        let red = s.tile(0, 0)
+        s.click(red.0, red.1)
+        let .Some(pinned) = s.app.canvas.pinned else { assert false; return }
+        assert pinned.tiles.len() == 2 * ROWS.to_u64()
+        assert s.app.pinned_path() == .Some(std.path.join(library_of(f), "red.png"))
+        assert s.app.asks.len() == 1
+        s.input(.Key { key: .Escape })
+        assert s.app.canvas.pinned.is_none()
+
+        // Dragging pans, and doesn't pin.
+        let before = s.app.canvas.viewport.mosaic_rect()
+        s.input(.Down { x: red.0, y: red.1 })
+        s.input(.Move { x: red.0 + 30.0, y: red.1 + 20.0 })
+        s.input(.Move { x: red.0 + 50.0, y: red.1 + 40.0 })
+        s.input(.Up { x: red.0 + 50.0, y: red.1 + 40.0 })
+        let after = s.app.canvas.viewport.mosaic_rect()
+        assert (after.min.x - before.min.x - 50.0).abs() < 0.01 && (after.min.y - before.min.y - 40.0).abs() < 0.01
+        assert s.app.canvas.pinned.is_none()
+
+        // Scrolling up zooms in, keeping what is under the pointer there.
+        let side = s.app.canvas.viewport.side()
+        s.input(.Wheel { x: 600.0, y: 300.0, dy: -100.0, dx: 0.0, phase: .None, momentum_phase: .None, precise: true })
+        assert s.app.canvas.viewport.side() > side
+        assert s.app.canvas.hovered.is_some()
+        s.click(SETUP_WIDTH + 5.0, MENU_HEIGHT + 5.0)
+        assert s.app.canvas.pinned.is_none()
+    }
+}
+
+test "buttons, the File menu and the export dialog answer clicks and Escape" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let s = shown(app_showing(f))
+        let setup = ui.key("window").child("main").child("panels").child("setup")
+        s.input(.Activate { id: setup.child("target").child("choose") })
+        assert s.app.asks.len() == 1 && s.app.asks[0] is .ChooseTargetImage
+        s.app.asks = []
+
+        s.input(.Activate { id: ui.key("window").child("main").child("menu").child("file") })
+        assert s.app.file_menu_open
+        // A click away from the menu closes it without reaching the canvas.
+        s.click(900.0, 400.0)
+        assert !s.app.file_menu_open && s.app.canvas.pinned.is_none()
+
+        s.input(.Activate { id: ui.key("window").child("main").child("menu").child("file") })
+        s.input(.Key { key: .Escape })
+        assert !s.app.file_menu_open
+
+        s.app.update(.File(.ExportPng))
+        s.redraw()
+        assert s.app.export_dialog_open
+        s.input(.Key { key: .Escape })
+        assert !s.app.export_dialog_open
+
+        // While a build runs, its controls are greyed out but Cancel works.
+        s.app.update(.Generate)
+        s.app.asks = []
+        s.redraw()
+        s.input(.Activate { id: setup.child("target").child("choose") })
+        assert s.app.asks.is_empty()
+        s.input(.Activate { id: setup.child("build").child("cancel") })
+        assert s.app.asks.len() == 1 && s.app.asks[0] is .CancelRunning
+    }
+}
+
+test "clicking at the far edge keeps that Tile in sight, and a double click pins nothing else" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let s = shown(app_showing(f))
+        let last = mosaic_maker.core.Tile { column: TILES_ACROSS - 1, row: 0 }
+        let at = s.tile(last.column, last.row)
+        s.click(at.0, at.1)
+        let .Some(pinned) = s.app.canvas.pinned else { assert false; return }
+        let index = pinned.source_image
+        let r = s.app.canvas.viewport.tile_rect(last)
+        assert r.min.x >= 0.0 && r.max.x <= s.app.canvas_size().w
+        // The view moved under the pointer, which has pointed at nothing since.
+        assert s.app.canvas.hovered.is_none()
+        s.input(.Down { x: at.0 - 1.0, y: at.1 })
+        s.input(.Up { x: at.0 - 1.0, y: at.1 })
+        if s.app.canvas.pinned is .Some(still) { assert still.source_image == index } else { assert false }
+        s.input(.Key { key: .Escape })
+        assert s.app.canvas.is_fitted && s.tile(last.column, last.row) == at
+    }
+}
+
+test "the bar's buttons and their keys zoom the canvas" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let s = shown(app_showing(f))
+        let fitted = s.app.canvas.viewport
+        let zoom = ui.key("window").child("main").child("menu").child("zoom")
+        let cmd = ui.Mods { cmd: true }
+        let shifted = ui.Mods { cmd: true, shift: true }
+
+        s.input(.Activate { id: zoom.child("steps").child("in") })
+        let once = s.app.canvas.viewport.side()
+        assert once > fitted.side() && !s.app.canvas.is_fitted
+        s.input(.Activate { id: zoom.child("steps").child("out") })
+        assert s.app.canvas.viewport.side() < once
+        s.input(.Activate { id: zoom.child("sizes").child("full") })
+        assert (s.app.canvas.zoom_percent(s.app.scale) - 100.0).abs() < 0.01
+        s.input(.Activate { id: zoom.child("sizes").child("fit") })
+        assert s.app.canvas.is_fitted && s.app.canvas.viewport == fitted
+
+        s.input(.Key { key: .Char { ch: '=' }, mods: cmd })
+        assert s.app.canvas.viewport.side() == once
+        s.input(.Key { key: .Char { ch: '0' }, mods: cmd })
+        assert s.app.canvas.viewport == fitted
+        s.input(.Key { key: .Char { ch: '+' }, mods: shifted })
+        assert s.app.canvas.viewport.side() == once
+        s.input(.Key { key: .Char { ch: '-' }, mods: cmd })
+        assert s.app.canvas.viewport.side() < once
+        s.input(.Key { key: .Char { ch: '1' }, mods: cmd })
+        assert (s.app.canvas.zoom_percent(s.app.scale) - 100.0).abs() < 0.01
+    }
+}
+
+test "Tab reaches the canvas, arrow keys move between Tiles, and Return and Escape pin and unpin" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let s = shown(app_showing(f))
+        let tabs: u32 = 0
+        while s.app.canvas.cursor_shown().is_none() && tabs < 40 {
+            s.input(.Key { key: .Tab })
+            tabs += 1
+        }
+        let middle = mosaic_maker.core.Tile { column: TILES_ACROSS / 2, row: ROWS / 2 }
+        assert s.app.canvas.cursor_shown() == .Some(middle)
+
+        s.input(.Key { key: .Left, mods: ui.Mods { shift: true } })
+        s.input(.Key { key: .Up })
+        assert s.app.canvas.cursor_shown() == .Some(mosaic_maker.core.Tile { column: 0, row: middle.row - 1 })
+        assert s.app.news == .Some("red.png, column 1, row 2") && s.app.canvas.pinned.is_none()
+        s.input(.Key { key: .Enter })
+        assert s.app.pinned_path() == .Some(std.path.join(library_of(f), "red.png"))
+        assert s.app.news == .Some("red.png, column 1, row 2, pinned")
+        // The view was refitted beside the inspector, and the keys are still on the same Tile.
+        s.input(.Key { key: .Down })
+        assert s.app.canvas.cursor_shown() == .Some(mosaic_maker.core.Tile { column: 0, row: middle.row })
+        s.input(.Key { key: .Escape })
+        assert s.app.canvas.pinned.is_none() && s.app.canvas.cursor_shown().is_some()
+        // Shortcuts still get through.
+        s.input(.Key { key: .Char { ch: '1' }, mods: ui.Mods { cmd: true } })
+        assert !s.app.canvas.is_fitted
+        s.input(.Key { key: .Tab })
+        assert s.app.canvas.cursor_shown().is_none()
+    }
+}
+
+test "a click hides the keys' Tile, and the arrows then go on from the one clicked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let s = shown(app_showing(f))
+        let red = s.tile(0, 0)
+        s.click(red.0, red.1)
+        assert s.app.canvas.pinned.is_some() && s.app.canvas.cursor_shown().is_none()
+        s.input(.Key { key: .Right })
+        assert s.app.canvas.cursor_shown() == .Some(mosaic_maker.core.Tile { column: 1, row: 0 })
+    }
+}
+
+test "an Export can be cancelled from the panel once, and a save shows no Cancel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let s = shown(app_showing(f))
+        let cancel = ui.key("window").child("main").child("panels").child("setup").child("build").child("cancel")
+        s.app.write(.ExportPng, path_in(f, "stripes.png"))
+        s.app.asks = []
+        s.redraw()
+        s.input(.Activate { id: cancel })
+        s.input(.Activate { id: cancel })
+        assert s.app.asks.len() == 1 && s.app.asks[0] is .CancelRunning
+        s.app.receive(.Cancelled)
+        assert s.app.news == .Some("Export cancelled.")
+        s.app.asks = []
+        s.app.write(.Save, path_in(f, "stripes.mosaic"))
+        s.app.asks = []
+        s.redraw()
+        s.input(.Activate { id: cancel })
+        assert s.app.asks.is_empty()
+    }
+}
+
+priv fn new_app(target_image: Option<str>, source_library: Option<str>) -> App {
+    App.new(Setup { target_image: target_image.clone(), source_library: source_library.clone(), settings: mosaic_maker.core.BuildSettings { tiles_across: 60, repeat_radius: 3, seed: 5 } })
+}
+
+test "a number says its range, and that it was held to it until it is changed again" {
+    let a = new_app(.None, .None)
+    assert a.limit_words(.TilesAcross) == "1 to 300" && a.limit_words(.Seed) == ""
+    a.update(.Type { number: .TilesAcross, text: "999" })
+    assert a.is_limited(.TilesAcross) && a.limit_words(.TilesAcross) == "300 at most"
+    assert a.news == .Some("Tiles Across: 300 at most") && a.limit_words(.RepeatRadius) == "0 to 20"
+    a.update(.Type { number: .TilesAcross, text: "0" })
+    assert a.limit_words(.TilesAcross) == "1 at least"
+    a.update(.Type { number: .TilesAcross, text: "300" })
+    assert !a.is_limited(.TilesAcross)
+    a.update(.Type { number: .Seed, text: "99999999999999999999999" })
+    assert a.limit_words(.Seed) == "18446744073709551615 at most"
+    a.update(.Step { number: .RepeatRadius, up: true })
+    assert a.limit_words(.Seed) == ""
+}
+
+test "the Repeat Radius says how far apart copies are, as it is set" {
+    let a = new_app(.None, .None)
+    assert a.help_words(.RepeatRadius) == "At least 3 Tiles between identical pictures."
+    a.update(.Type { number: .RepeatRadius, text: "1" })
+    assert a.help_words(.RepeatRadius) == "At least 1 Tile between identical pictures."
+    a.update(.Type { number: .RepeatRadius, text: "0" })
+    assert a.help_words(.RepeatRadius) == "Identical pictures may touch."
+    assert a.help_words(.Seed) == "Makes no difference while the Repeat Radius is 0."
+}
+
+test "the empty canvas says what is still to be chosen, then what is being done" {
+    let some: Option<str> = .Some("/a")
+    assert new_app(.None, .None).words_for_nothing_shown().ends_with("Choose both, then build it.")
+    assert new_app(some, .None).words_for_nothing_shown().starts_with("Now choose a Source Library")
+    assert new_app(.None, some).words_for_nothing_shown().starts_with("Now choose a Target Image")
+    let a = new_app(some, some)
+    assert a.words_for_nothing_shown().starts_with("Ready to build")
+    a.update(.Generate)
+    assert a.words_for_nothing_shown() == "The Mosaic will appear here once it is built."
+    let opening = new_app(.None, .None)
+    opening.open("/b/cat.mosaic")
+    assert opening.words_for_nothing_shown() == "Opening cat.mosaic…"
+}
+
+test "trying another arrangement builds with a new Seed, unless there is only one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let s = shown(app_showing(f))
+        let another = ui.key("window").child("main").child("panels").child("setup").child("another").child("try")
+        // The fixture's Repeat Radius is 0.
+        s.input(.Activate { id: another })
+        assert s.app.asks.is_empty() && s.app.why_not_another().is_some()
+
+        s.app.update(.Type { number: .RepeatRadius, text: "1" })
+        s.redraw()
+        s.input(.Activate { id: another })
+        assert s.app.asks.len() == 1 && s.app.asks[0] is .PickSeed { and_build } && and_build
+        s.app.asks = []
+        s.app.picked_seed(77, true)
+        assert s.app.asks.len() == 1 && s.app.asks[0] is .Run(.Build { settings, .. }) && settings.seed == 77
+        s.app.update(.TryAnother)
+        assert s.app.asks.len() == 1
+    }
+}
+
+test "a new Seed alone builds nothing" {
+    let some: Option<str> = .Some("/a")
+    let a = new_app(some, some)
+    a.update(.Randomise)
+    assert a.asks.len() == 1 && a.asks[0] is .PickSeed { and_build } && !and_build
+    a.asks = []
+    a.picked_seed(9, false)
+    assert a.asks.is_empty() && a.typed(.Seed) == "9"
+}
+
+test "the export dialog gives the PNG's size, and refuses one over a gigapixel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("mosaic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture_in(t)?
+        let a = app_showing(f)
+        a.update(.File(.ExportPng))
+        assert a.help_words(.TileSize) == "The PNG will be 512 × 256 px."
+        // More than any Tile Size that can be typed.
+        a.export_tile_size = 20_000
+        assert a.export_size().is_none() && a.help_words(.TileSize).starts_with("The PNG would be over a gigapixel")
+        a.update(.Export)
+        assert a.export_dialog_open && a.asks.is_empty()
+    }
+}

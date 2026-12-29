@@ -1,0 +1,197 @@
+namespace mosaic_maker.core
+
+// The Credits List: a Mosaic's Target Image and Source Images with their Credits, and how many
+// Tiles each Source Image fills, as Markdown.
+
+/// A row of the Credits List, with what it is sorted by.
+priv struct ListedSourceImage { index: u64, tiles: u64, artist: Option<str>, title: Option<str>, file_name: str, path: str }
+
+/// Writes the Credits List to a Markdown file at `path`, replacing any file there. An existing
+/// file is left as it was if saving fails.
+pub fn Mosaic.save_credits_list(m: Mosaic, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let list = m.credits_list()
+    write_replacing<std.sys.IoError>(path) { file => std.sys.Fs.write_all(file, list)? }?
+}
+
+/// The Credits List as Markdown: a Target Image section with its Credit on one line, a Source
+/// Images table of every credited Source Image with how many Tiles it fills, and a Without a
+/// Credit table of the rest, left out when there are none.
+pub fn Mosaic.credits_list(m: Mosaic) -> str {
+    let tiles: Vec<u64> = Vec.filled(m.source_images.len(), 0)
+    for index in m.tile_source_images { tiles[index] += 1 }
+    let credited: Vec<ListedSourceImage> = []
+    let uncredited: Vec<ListedSourceImage> = []
+    for i in 0..m.source_images.len() {
+        let file_name = m.source_images[i].file_name()
+        let path = m.source_images[i].last_known_path.clone()
+        if m.source_images[i].credit is .Some(credit) {
+            let artist = sorting_key(credit.artist)
+            let title = sorting_key(credit.title)
+            credited.push(ListedSourceImage { index: i, tiles: tiles[i], artist, title, file_name, path })
+        } else {
+            uncredited.push(ListedSourceImage { index: i, tiles: tiles[i], artist: .None, title: .None, file_name, path })
+        }
+    }
+    credited.sort_by { a, b => listed_order(a, b) }
+    uncredited.sort_by { a, b => listed_order(a, b) }
+
+    let list = "## Target Image\n\n"
+    list.push(target_image_line(m))
+    list.push("\n\n## Source Images\n\n")
+    list.push("| Artist | Title | Date | Collection | Tiles |\n")
+    list.push("| --- | --- | --- | --- | ---: |\n")
+    for row in credited {
+        if m.source_images[row.index].credit is .Some(credit) {
+            let artist = escaped_field(credit.artist)
+            let title = linked_title(credit, "") ?? ""
+            let date = escaped_field(credit.date)
+            let collection = escaped_field(credit.collection)
+            list.push("| $artist | $title | $date | $collection | ${row.tiles} |\n")
+        }
+    }
+    if !uncredited.is_empty() {
+        list.push("\n## Without a Credit\n\n")
+        list.push("| File | Tiles |\n")
+        list.push("| --- | ---: |\n")
+        for row in uncredited { list.push("| ${escaped_for_markdown(row.file_name)} | ${row.tiles} |\n") }
+    }
+    list
+}
+
+/// By artist then title ignoring case, unknown ones after known ones, then file name.
+priv fn listed_order(a: ListedSourceImage, b: ListedSourceImage) -> Ordering {
+    let by_artist = unknown_last(a.artist, b.artist)
+    if !(by_artist is .Equal) { return by_artist }
+    let by_title = unknown_last(a.title, b.title)
+    if !(by_title is .Equal) { return by_title }
+    let by_name = std.text.cmp(a.file_name, b.file_name)
+    if !(by_name is .Equal) { return by_name }
+    std.text.cmp(a.path, b.path)
+}
+
+priv fn unknown_last(a: Option<str>, b: Option<str>) -> Ordering {
+    if a is .Some(x) {
+        if b is .Some(y) { return std.text.cmp(x, y) }
+        return .Less
+    }
+    if b.is_some() { .Greater } else { .Equal }
+}
+
+priv fn sorting_key(field: Option<str>) -> Option<str> {
+    let .Some(text) = field else { return .None }
+    .Some(std.text.lower(collapsed(text)))
+}
+
+/// The Target Image's Credit on one line: artist, italic title, date and collection. Its file
+/// name when it has no Credit.
+priv fn target_image_line(m: Mosaic) -> str {
+    let .Some(credit) = m.target_image_credit else { return escaped_for_markdown(file_name_of(m.target_image)) }
+    let parts: Vec<str> = []
+    if credit.artist is .Some(artist) { parts.push(escaped_for_markdown(artist)) }
+    if linked_title(credit, "*") is .Some(title) { parts.push(title) }
+    if credit.date is .Some(date) { parts.push(escaped_for_markdown(date)) }
+    if credit.collection is .Some(collection) { parts.push(escaped_for_markdown(collection)) }
+    std.text.join(parts, ", ")
+}
+
+/// The Credit's shown title between `emphasis` marks, linked by its web link if it has one.
+/// `None` if it has none.
+priv fn linked_title(credit: Credit, emphasis: str) -> Option<str> {
+    let .Some(shown) = credit.shown_title() else { return .None }
+    let title = "$emphasis${escaped_for_markdown(shown)}$emphasis"
+    if credit.web_link() is .Some(link) { return .Some("[$title](${destination(link)})") }
+    .Some(title)
+}
+
+priv fn escaped_field(field: Option<str>) -> str {
+    let .Some(text) = field else { return "" }
+    escaped_for_markdown(text)
+}
+
+priv fn is_whitespace(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a)
+        || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+/// `field` with its whitespace collapsed to single spaces.
+priv fn collapsed(field: str) -> str {
+    let out = ""
+    let gap = false
+    for c in field.chars() {
+        if is_whitespace(c) {
+            gap = true
+            continue
+        }
+        if gap && !out.is_empty() { out.push(" ") }
+        gap = false
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}
+
+/// `field` as Markdown text that shows as written, on one line and inside a table: its
+/// whitespace collapsed and its characters that mean something in Markdown escaped. A `&` is
+/// escaped only where it starts an entity, a `!` only before a bracket, and the field's start
+/// only where it would begin a heading or list, so ordinary text such as "Braun & Co." stays as
+/// written.
+pub fn escaped_for_markdown(field: str) -> str {
+    let text = collapsed(field)
+    let marker = block_marker(text)
+    let escaped = std.bytes.Bytes.new()
+    // Every character that is escaped is ASCII, so the rest can go byte by byte.
+    for at in 0..text.len() {
+        let b = text.byte(at)
+        let escape = match b {
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~' => true
+            '&' => starts_entity(text, at)
+            '!' => at + 1 < text.len() && text.byte(at + 1) == '['
+            _ => marker is .Some(i) && i == at
+        }
+        if escape { escaped.push_byte('\\') }
+        escaped.push_byte(b)
+    }
+    escaped.to_str() ?? text
+}
+
+/// Where the character is that would make `text`, at the start of a line, begin a heading or a
+/// list: a leading `#`, `-` or `+`, or the `.` or `)` after leading digits that ends an ordered
+/// list's number.
+priv fn block_marker(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    let first = text.byte(0)
+    if first == '#' || first == '-' || first == '+' { return .Some(0) }
+    let digits: u64 = 0
+    while digits < text.len() && std.text.is_ascii_digit(text.byte(digits)) { digits += 1 }
+    if digits == 0 || digits > 9 || digits == text.len() { return .None }
+    if text.byte(digits) != '.' && text.byte(digits) != ')' { return .None }
+    let ends_number = digits + 1 == text.len() || text.byte(digits + 1) == ' '
+    if ends_number { .Some(digits) } else { .None }
+}
+
+/// Whether an entity such as `&amp;` or `&#38;` starts at the `&` at `at`.
+priv fn starts_entity(text: str, at: u64) -> bool {
+    let start = at + 1
+    if start < text.len() && text.byte(start) == '#' { start += 1 }
+    let end = start
+    while end < text.len() && std.text.is_ascii_alnum(text.byte(end)) { end += 1 }
+    end > start && end < text.len() && text.byte(end) == ';'
+}
+
+/// `web_link` as a Markdown link destination, with the characters that would end it, or a
+/// table's column, percent-encoded.
+priv fn destination(web_link: str) -> str {
+    let out = ""
+    for c in web_link.chars() {
+        match c {
+            '(' => out.push("%28")
+            ')' => out.push("%29")
+            '<' => out.push("%3C")
+            '>' => out.push("%3E")
+            '|' => out.push("%7C")
+            '\\' => out.push("%5C")
+            '`' => out.push("%60")
+            _ => if is_whitespace(c) { out.push("%20") } else { std.text.push_scalar(mut out, c) }
+        }
+    }
+    out
+}

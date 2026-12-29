@@ -1,0 +1,138 @@
+namespace mosaic_maker.app
+
+// How the canvas makes room and zooms, on a Mosaic of 60 × 40 Tiles.
+
+priv fn screen_of(w: f32, h: f32) -> mosaic_maker.core.ScreenRect {
+    mosaic_maker.core.ScreenRect { min: mosaic_maker.core.ScreenPoint { x: 0.0, y: 0.0 }, max: mosaic_maker.core.ScreenPoint { x: w, y: h } }
+}
+
+priv fn is_whole(c: Canvas, screen: mosaic_maker.core.ScreenRect) -> bool { c.viewport == c.viewport.refitted(screen) }
+
+priv fn shows_all_of(c: Canvas, tile: mosaic_maker.core.Tile, screen: mosaic_maker.core.ScreenRect) -> bool {
+    let r = c.viewport.tile_rect(tile)
+    r.min.x >= 0.0 && r.min.y >= 0.0 && r.max.x <= screen.max.x && r.max.y <= screen.max.y
+}
+
+test "a fitted Mosaic stays whole as the inspector opens and closes and the window is resized" {
+    let wide = screen_of(800.0, 664.0)
+    let narrow = screen_of(480.0, 664.0)
+    let c = Canvas.fitting(60, 40, wide)
+    c.make_room(mosaic_maker.core.Tile { column: 59, row: 0 }, narrow)
+    assert c.is_fitted && is_whole(c, narrow)
+    c.take_back_room(wide)
+    assert c.is_fitted && is_whole(c, wide)
+    c.resize(wide, narrow)
+    assert is_whole(c, narrow)
+}
+
+test "a view the user chose moves only to keep the clicked Tile in sight, and comes back" {
+    let wide = screen_of(800.0, 664.0)
+    let narrow = screen_of(480.0, 664.0)
+    let c = Canvas.fitting(60, 40, wide)
+    c.zoom(.FullSize, 2.0, wide)
+    assert !c.is_fitted
+    let before = c.viewport
+    let .Some(left) = before.tile_at(mosaic_maker.core.ScreenPoint { x: 200.0, y: 300.0 }) else { assert false; return }
+    let .Some(right) = before.tile_at(mosaic_maker.core.ScreenPoint { x: 790.0, y: 300.0 }) else { assert false; return }
+
+    c.make_room(left, narrow)
+    assert c.viewport == before
+    c.take_back_room(wide)
+    assert c.viewport == before
+
+    c.make_room(right, narrow)
+    assert c.viewport != before && c.viewport.side() == before.side() && shows_all_of(c, right, narrow)
+    c.take_back_room(wide)
+    assert c.viewport == before
+
+    // Once the user has moved it, it stays where they left it.
+    c.make_room(right, narrow)
+    let _ = c.take(.Scrolled { x: 200.0, y: 300.0, down: -50.0 }, narrow)
+    let chosen = c.viewport
+    c.take_back_room(wide)
+    assert c.viewport == chosen
+}
+
+test "resizing the window keeps the middle of a view the user chose" {
+    let before = screen_of(800.0, 664.0)
+    let after = screen_of(1000.0, 500.0)
+    let c = Canvas.fitting(60, 40, before)
+    c.zoom(.FullSize, 2.0, before)
+    c.viewport.pan(37.0, 21.0)
+    let tile = c.viewport.tile_at(mosaic_maker.core.middle_of(before))
+    c.resize(before, after)
+    assert tile.is_some() && c.viewport.tile_at(mosaic_maker.core.middle_of(after)) == tile
+}
+
+test "zooming by steps passes 100%, stops at the limits, and Fit undoes it all" {
+    let screen = screen_of(800.0, 664.0)
+    let c = Canvas.fitting(60, 40, screen)
+    let fitted = c.viewport
+    let last = c.zoom_percent(2.0)
+    let passed_full_size = false
+    while c.can_zoom(.In, 2.0) {
+        c.zoom(.In, 2.0, screen)
+        assert c.zoom_percent(2.0) > last
+        last = c.zoom_percent(2.0)
+        if (last - 100.0).abs() < 0.01 { passed_full_size = true }
+    }
+    assert passed_full_size && c.viewport.side() == mosaic_maker.core.MAX_TILE_SIDE
+    while c.can_zoom(.Out, 2.0) {
+        c.zoom(.Out, 2.0, screen)
+        assert c.zoom_percent(2.0) < last
+        last = c.zoom_percent(2.0)
+    }
+    assert last < 1.5
+    c.zoom(.Fit, 2.0, screen)
+    assert c.is_fitted && c.viewport == fitted
+}
+
+test "a Mosaic dragged past its limit stops in sight, and comes back with the pointer" {
+    let screen = screen_of(800.0, 664.0)
+    let c = Canvas.fitting(60, 40, screen)
+    let before = c.viewport.mosaic_rect()
+    let _ = c.take(.Pressed { x: 400.0, y: 300.0 }, screen)
+    let _ = c.take(.Moved { x: 4000.0, y: 300.0 }, screen)
+    assert c.viewport.mosaic_rect().min.x <= 400.0 && c.viewport.visible_tiles(screen).count() > 0
+    let _ = c.take(.Moved { x: 410.0, y: 300.0 }, screen)
+    assert (c.viewport.mosaic_rect().min.x - before.min.x - 10.0).abs() < 0.01
+    assert c.take(.Released { x: 410.0, y: 300.0 }, screen).is_none()
+}
+
+test "the arrow keys go on from the last Tile, or the middle, and keep their Tile in sight" {
+    let screen = screen_of(800.0, 664.0)
+    let c = Canvas.fitting(60, 40, screen)
+    let fitted = c.viewport
+    let _ = c.take_keys(.Focused, screen)
+    let .Some(middle) = c.cursor_shown() else { assert false; return }
+    assert middle == mosaic_maker.core.Tile { column: 30, row: 20 }
+    for _ in 0..70u32 { let _ = c.take_keys(.Step { columns: 1, rows: 0 }, screen) }
+    // At the edge of a fitted Mosaic, nothing needs to move.
+    assert c.cursor == .Some(mosaic_maker.core.Tile { column: 59, row: 20 }) && c.viewport == fitted
+
+    c.zoom(.FullSize, 2.0, screen)
+    assert c.cursor_shown().is_some()
+    let _ = c.take_keys(.Step { columns: -1, rows: 0 }, screen)
+    for _ in 0..12u32 {
+        let _ = c.take_keys(.Step { columns: 0, rows: 1 }, screen)
+        let .Some(tile) = c.cursor_shown() else { assert false; return }
+        assert shows_all_of(c, tile, screen)
+    }
+
+    // Zooming in and shrinking the window keep it in sight too.
+    for screen in [screen, screen_of(300.0, 250.0)] {
+        c.resize(screen_of(800.0, 664.0), screen)
+        c.zoom(.In, 2.0, screen)
+        let .Some(tile) = c.cursor_shown() else { assert false; return }
+        assert shows_all_of(c, tile, screen)
+    }
+    c.resize(screen_of(300.0, 250.0), screen)
+
+    // The pointer takes over, and the keys take back over from the same Tile.
+    let before = c.cursor
+    let _ = c.take(.Moved { x: 100.0, y: 100.0 }, screen)
+    assert c.cursor_shown().is_none() && c.hovered == c.viewport.tile_at(mosaic_maker.core.ScreenPoint { x: 100.0, y: 100.0 })
+    assert c.take_keys(.Pin, screen) == before && c.cursor_shown() == before
+    let _ = c.take_keys(.Blurred, screen)
+    assert c.cursor_shown().is_none() && c.hovered.is_none()
+}

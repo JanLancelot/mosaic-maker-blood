@@ -1,0 +1,138 @@
+namespace mosaic_maker.core
+
+// What a build reads from its Source Library before analysing any picture: the files that may
+// hold Source Images, and the Credits Files' Credits.
+//
+// Two Credits Files are read: the one at the root of the Source Library, crediting its Source
+// Images, and the one beside the Target Image, crediting it. When the Target Image sits at the
+// root of the Source Library, they are the same file. Any other is ignored.
+
+/// What a build reads from its Source Library.
+pub struct SourceLibraryContents {
+    /// Every file that may hold a Source Image, relative to the Source Library, in path order.
+    pub files: Vec<str>
+    /// The Credits in the Source Library's Credits File, by path.
+    pub credits: Credits
+    /// The Target Image's Credit, if its Credits File gives one.
+    pub target_image_credit: Option<Credit>
+    /// What was wrong with the Source Library's folders and Credits Files.
+    pub warnings: Vec<BuildWarning>
+}
+
+/// The Credit of a Source Image found at `paths`, relative to the Source Library and in path
+/// order: that of the first of them its Credits File credits.
+pub fn SourceLibraryContents.credit_of(c: SourceLibraryContents, paths: [str]) -> Option<Credit> {
+    for path in paths {
+        if c.credits.of(path) is .Some(credit) { return .Some(credit) }
+    }
+    .None
+}
+
+/// Reads `source_library` for a build of `target_image`. Only an unreadable `source_library`
+/// itself is an error; everything else wrong with it is a warning: a subfolder that can't be
+/// read, a linked folder, a Credits File that is ignored or can't be read or parsed, rows of the
+/// Source Library's naming no file in it (except the Target Image's own when the two share the
+/// file), and paths listed more than once (only the Target Image's own in a Credits File that
+/// credits only it, since its other rows are ignored).
+pub fn read_source_library(source_library: str, target_image: str) -> SourceLibraryContents needs { std.sys.Fs } fails { std.sys.IoError } {
+    let warnings: Vec<BuildWarning> = []
+    let scanned = files_in(source_library, mut warnings)?
+    let target_image_name = file_name_of(target_image)
+    let target_image_folder = folder_within(folder_of(target_image), source_library)
+    let shares_credits_file = target_image_folder is .Some(folder) && folder.is_empty()
+
+    let files: Vec<str> = []
+    let has_source_library_file = false
+    for file in move scanned {
+        if file_name_of(file) != CREDITS_FILE_NAME {
+            files.push(move file)
+            continue
+        }
+        // The Target Image's Credits File is read from beside it, wherever that is.
+        let folder = std.path.parent(file) ?? ""
+        if file == CREDITS_FILE_NAME {
+            has_source_library_file = true
+        } else if !(target_image_folder is .Some(beside) && beside == folder) {
+            warnings.push(.IgnoredCreditsFile { path: move file })
+        }
+    }
+
+    let credits = Credits.none()
+    if has_source_library_file {
+        credits = Credits.read(std.path.join(source_library, CREDITS_FILE_NAME), .SourceLibrary, mut warnings)
+        for path in credits.repeated_paths {
+            warnings.push(.DuplicateCreditsPath { credits_file: .SourceLibrary, path: path.clone() })
+        }
+        let unknown: Vec<str> = []
+        for path in credits.paths_naming_none_of(files) {
+            if !(shares_credits_file && path == target_image_name) { unknown.push(path.clone()) }
+        }
+        if !unknown.is_empty() { warnings.push(.UnknownCreditsPaths { paths: move unknown }) }
+    }
+
+    let target_image_credit: Option<Credit> = .None
+    if shares_credits_file {
+        target_image_credit = credits.of(target_image_name)
+    } else {
+        let beside = Credits.read(std.path.join(folder_of(target_image), CREDITS_FILE_NAME), .TargetImage, mut warnings)
+        if beside.repeated_paths.contains(target_image_name) {
+            warnings.push(.DuplicateCreditsPath { credits_file: .TargetImage, path: target_image_name.clone() })
+        }
+        target_image_credit = beside.of(target_image_name)
+    }
+    SourceLibraryContents {
+        files: move files
+        credits: move credits
+        target_image_credit: move target_image_credit
+        warnings: move warnings
+    }
+}
+
+/// Where `folder` is within `source_library`, however each is written: empty for its root, and
+/// `None` if it is outside it.
+priv fn folder_within(folder: str, source_library: str) -> Option<str> needs { std.sys.Fs } {
+    let inner = try { std.sys.Fs.resolve(folder)? } catch { _ => return .None }
+    let outer = try { std.sys.Fs.resolve(source_library)? } catch { _ => return .None }
+    within(inner, outer)
+}
+
+/// Every file under `source_library`, at any depth, relative to it and in path order so
+/// builds are repeatable. Hidden files and folders (named with a leading `.`) are left
+/// out. A subfolder that can't be read is skipped with a warning; only an unreadable
+/// `source_library` itself is an error.
+priv fn files_in(source_library: str, mut warnings: Vec<BuildWarning>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = []
+    let folders: Vec<str> = [""]
+    while (try folders.pop()).ok() is .Some(folder) {
+        let path = if folder.is_empty() { source_library.clone() } else { std.path.join(source_library, folder) }
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(path)? } catch {
+            e => {
+                if folder.is_empty() { fail e }
+                warnings.push(.SkippedFile { path: folder.clone(), reason: .Unreadable(why_unreadable(e.kind)) })
+                []
+            }
+        }
+        for entry in entries {
+            if entry.name.starts_with(".") { continue }
+            let relative_path = if folder.is_empty() { entry.name.clone() } else { std.path.join(folder, entry.name) }
+            match kind_followed(entry.kind, std.path.join(path, entry.name)) {
+                .File => files.push(move relative_path)
+                // A symbolic link to a folder isn't followed, so a link cycle can't trap the scan.
+                .Dir => if entry.kind is .Symlink {
+                    warnings.push(.SkippedFile { path: move relative_path, reason: .LinkedFolder })
+                } else {
+                    folders.push(move relative_path)
+                }
+                _ => {}
+            }
+        }
+    }
+    files.sort_by { a, b => path_order(a, b) }
+    files
+}
+
+/// What the entry at `path` is, or for a symbolic link what it leads to.
+priv fn kind_followed(kind: std.sys.FileKind, path: str) -> std.sys.FileKind needs { std.sys.Fs } {
+    if !(kind is .Symlink) { return kind }
+    try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind } catch { _ => .Other }
+}
